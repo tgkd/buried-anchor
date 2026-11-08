@@ -396,6 +396,38 @@ enum CoordinatorChecks {
 
         do {
             let hardware = FakeAudioHardware()
+            var time: TimeInterval = 0
+            let core = AudioCoordinator(hardware: hardware, now: { time })
+            core.setGain(0, key: a, members: [11])
+            core.setGain(0, key: b, members: [12])
+            core.tick()
+            time = 2
+            core.tick()
+
+            // During auto-switch, one process can still report the old output.
+            hardware.routes[11] = [1]
+            hardware.output = OutputRoute(id: 2, uid: "output.two", name: "New output")
+            core.invalidate()
+            core.tick()
+            check(core.taps[a] == nil && core.controls[a]?.needsAttention == true && core.priming,
+                  "a lagging process route is excluded while the other muted tap primes")
+            let builds = hardware.primingBuilds
+            hardware.routes[11] = []
+            time = 4
+            core.tick()
+            check(core.taps[a]?.route == "output.two" && core.controls[a] == .muted
+                  && core.priming && hardware.hasIO && hardware.primingBuilds == builds + 1
+                  && !core.running && hardware.builds == 0,
+                  "a muted tap returning after route exclusion gets fresh tap-only priming after the old deadline")
+            time = 6
+            core.tick()
+            check(!core.priming && !hardware.hasIO && core.aggregate == nil && core.taps[a]?.behavior == .muted,
+                  "replacement mute priming expires without releasing the mute")
+            core.shutdown()
+        }
+
+        do {
+            let hardware = FakeAudioHardware()
             let core = AudioCoordinator(hardware: hardware)
             hardware.routes[11] = []
             core.setGain(0, key: a, members: [11])

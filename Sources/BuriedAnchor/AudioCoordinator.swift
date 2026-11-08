@@ -290,6 +290,10 @@ final class AudioCoordinator: @unchecked Sendable {
                         tap = ManagedTap(id: id, uuid: tap.uuid, key: key, members: tap.members,
                                          route: tap.route, behavior: tap.behavior, stream: tap.stream)
                         taps[key] = tap
+                        // A route can become eligible again after its old tap was removed.
+                        // Every new explicit mute needs IO, even with unchanged members.
+                        // Keep this pending across failures until a graph starts successfully.
+                        if request.gain == 0 { pendingPriming.insert(key) }
                         try applyTap(&tap)
                     }
                     if let tap = taps[key], tap.members.isEmpty {

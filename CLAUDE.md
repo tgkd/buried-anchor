@@ -142,6 +142,8 @@ tail -F ~/Library/Logs/BuriedAnchor/events.jsonl | jq -r '[.time, .event, .detai
   mute; priming repeats on retry until a graph starts. Pre-roll is per source, and only a source
   that still exists with a non-unity gain can hold IO open.
 - Prime taps that only 0% sources need through a tap-only aggregate with a silent IOProc; never
+  skip priming for a newly created 0% tap returning from temporary route exclusion, even if its
+  process members are unchanged and the previous pre-roll deadline has expired. Never
   start the physical output device for a muted source, because that steals auto-switching
   headphones. If HAL rejects the tap-only aggregate, fall back to the output graph and journal
   `graph.primingFallback`. A pre-roll involving a nonzero source uses the output graph so its first
