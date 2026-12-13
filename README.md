@@ -33,8 +33,9 @@ hidden; their saved volume applies again when they play.
   not be controlled.
 
 Settings are remembered per app. iOS Simulator apps are remembered by bundle ID, so a setting
-survives reinstalling the app. Settings also offers launch at login and optional soft saturation
-for the controlled mix.
+survives reinstalling the app. Settings also offers launch at login, optional soft saturation
+for the controlled mix, and hiding the menu-bar icon. While the icon is hidden, open Buried Anchor
+again from Finder or Spotlight to bring it back.
 
 ## Limitations
 

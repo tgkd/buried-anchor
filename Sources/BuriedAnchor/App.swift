@@ -4,9 +4,14 @@ import SwiftUI
 @main
 struct BuriedAnchorApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @AppStorage(MenuBarIcon.visibleKey) private var showsMenuBarIcon = true
 
     var body: some Scene {
-        MenuBarExtra("Buried Anchor", systemImage: "slider.horizontal.below.square.filled.and.square") {
+        MenuBarExtra(
+            "Buried Anchor",
+            systemImage: "slider.horizontal.below.square.filled.and.square",
+            isInserted: $showsMenuBarIcon
+        ) {
             MixerPanel(model: delegate.model)
         }
         .menuBarExtraStyle(.window)
@@ -57,6 +62,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         model.start()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        MenuBarIcon.show()
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {

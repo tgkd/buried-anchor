@@ -32,8 +32,17 @@ enum LoginItem {
     }
 }
 
+enum MenuBarIcon {
+    static let visibleKey = "showMenuBarIcon"
+
+    static func show() {
+        UserDefaults.standard.set(true, forKey: visibleKey)
+    }
+}
+
 struct SettingsView: View {
     let model: MixerModel
+    @AppStorage(MenuBarIcon.visibleKey) private var showsMenuBarIcon = true
     @State private var journalBytes: UInt64 = 0
 
     private var launchBinding: Binding<Bool> {
@@ -65,8 +74,13 @@ struct SettingsView: View {
                             .font(.caption)
                     }
                 }
+                Toggle("Show toolbar icon", isOn: $showsMenuBarIcon)
+                Text("When the icon is hidden, open Buried Anchor again from Finder or Spotlight to bring it back.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } header: {
-                Text("Startup")
+                Text("General")
             }
 
             Section {
