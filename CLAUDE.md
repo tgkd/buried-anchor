@@ -20,7 +20,8 @@ make sign         # debug bundle and stable signing
 make run          # sign and launch via LaunchServices
 make prod         # signed release in dist/BuriedAnchor.app
 make prod-run     # release build and launch
-make install      # release to /Applications
+make install      # release to /Applications and relaunch
+make icon         # regenerate Resources/AppIcon.icns
 make stop
 make logs         # live engine logging
 make reset-tcc    # explicit capture-permission reset; unnecessary for normal rebuilds

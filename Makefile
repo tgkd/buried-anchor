@@ -7,14 +7,18 @@ BUNDLE_ID := com.buriedanchor.mixer
 APP_DIR ?= .build
 APP := $(APP_DIR)/BuriedAnchor.app
 
-.PHONY: build bundle sign run stop prod prod-run install logs identities reset-tcc clean distclean
+.PHONY: icon build bundle sign run stop prod prod-run install logs identities reset-tcc clean distclean
+
+icon:
+	swift scripts/make-icon.swift Resources/AppIcon.icns
 
 build:
 	swift build -c $(CONFIG)
 
 bundle: build
 	rm -rf $(APP)
-	mkdir -p $(APP)/Contents/MacOS
+	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
+	cp Resources/AppIcon.icns $(APP)/Contents/Resources/AppIcon.icns
 	cp "$$(swift build -c $(CONFIG) --show-bin-path)/BuriedAnchor" $(APP)/Contents/MacOS/BuriedAnchor
 	cp Resources/Info.plist $(APP)/Contents/Info.plist
 	plutil -insert BuriedAnchorRevision -string "$$(git describe --always --dirty 2>/dev/null || echo unknown)" $(APP)/Contents/Info.plist
@@ -48,7 +52,8 @@ install: prod
 	@pkill -x BuriedAnchor 2>/dev/null || true
 	rm -rf /Applications/BuriedAnchor.app
 	cp -R dist/BuriedAnchor.app /Applications/BuriedAnchor.app
-	@echo "installed to /Applications/BuriedAnchor.app"
+	open -a /Applications/BuriedAnchor.app
+	@echo "installed to /Applications/BuriedAnchor.app and launched"
 
 stop:
 	@pkill -x BuriedAnchor 2>/dev/null || true
