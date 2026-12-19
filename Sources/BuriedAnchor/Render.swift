@@ -27,6 +27,7 @@ final class MixRenderer: @unchecked Sendable {
     static let maxOutputChannels = 64
     static let rampSeconds: Float = 0.03
     static let softClipKnee: Float = 0.7
+    static let boostedGainThreshold: Float = 1.001
 
     private let targets: UnsafeMutablePointer<Atomic<Float>>
     private let current: UnsafeMutablePointer<Atomic<Float>>
@@ -45,6 +46,8 @@ final class MixRenderer: @unchecked Sendable {
     private let softClip = Atomic<Bool>(false)
     private let coefficient = Atomic<Float>(0.3)
     private let layoutFault = Atomic<Bool>(false)
+    private let carriesMix: UnsafeMutablePointer<Bool>
+    private let limiter = BoostLimiter(laneCapacity: MixRenderer.maxOutputChannels)
 
     init() {
         targets = .allocate(capacity: Self.maxSlots)
@@ -69,6 +72,8 @@ final class MixRenderer: @unchecked Sendable {
         outputBuffer.initialize(repeating: -1, count: Self.maxOutputChannels)
         outputOffset.initialize(repeating: 0, count: Self.maxOutputChannels)
         outputStride.initialize(repeating: 1, count: Self.maxOutputChannels)
+        carriesMix = .allocate(capacity: Self.maxOutputChannels)
+        carriesMix.initialize(repeating: false, count: Self.maxOutputChannels)
     }
 
     deinit {
@@ -85,12 +90,14 @@ final class MixRenderer: @unchecked Sendable {
         outputBuffer.deallocate()
         outputOffset.deallocate()
         outputStride.deallocate()
+        carriesMix.deallocate()
     }
 
     func configure(sampleRate: Double, framesPerBuffer: Int) {
         guard sampleRate > 0, framesPerBuffer > 0 else { return }
         let bufferSeconds = Float(Double(framesPerBuffer) / sampleRate)
         coefficient.store(1 - exp(-bufferSeconds / Self.rampSeconds), ordering: .relaxed)
+        limiter.configure(sampleRate: sampleRate)
     }
 
     func apply(_ layout: GraphLayout, gains: [Float]) {
@@ -99,9 +106,15 @@ final class MixRenderer: @unchecked Sendable {
         epochCell.wrappingAdd(1, ordering: .relaxed)
         epochCallbacks.store(0, ordering: .relaxed)
         epochFrames.store(0, ordering: .relaxed)
+        limiter.reset()
+        carriesMix.update(repeating: false, count: Self.maxOutputChannels)
         let slots = min(layout.slots.count, Self.maxSlots)
         for slot in 0..<slots {
             let source = layout.slots[slot]
+            for target in source.targets.prefix(source.channels)
+            where target >= 0 && target < Self.maxOutputChannels {
+                carriesMix[target] = true
+            }
             slotInputBuffer[slot] = Int32(source.inputBuffer)
             slotChannels[slot] = Int32(source.channels)
             slotScale[slot] = source.scale
@@ -128,6 +141,7 @@ final class MixRenderer: @unchecked Sendable {
     func clearSlots() {
         activeSlots.store(0, ordering: .releasing)
         outputChannelCount.store(0, ordering: .relaxed)
+        limiter.reset()
     }
 
     func setGain(_ gain: Float, slot: Int) {
@@ -262,6 +276,7 @@ final class MixRenderer: @unchecked Sendable {
         }
         if mixed > 0 { epochFrames.wrappingAdd(UInt64(mixed), ordering: .relaxed) }
 
+        let limited = limit(outputs, channels: channelCount, slots: slots, frames: frameLimit)
         var loudest: Float = 0
         let shaping = softClip.load(ordering: .relaxed)
         for index in 0..<outputs.count {
@@ -274,7 +289,8 @@ final class MixRenderer: @unchecked Sendable {
             loudest = max(loudest, peak)
             if shaping {
                 Self.shape(data, count: Int(samples))
-            } else {
+            }
+            if limited || !shaping {
                 var low: Float = -1
                 var high: Float = 1
                 vDSP_vclip(data, 1, &low, &high, data, 1, samples)
@@ -282,6 +298,28 @@ final class MixRenderer: @unchecked Sendable {
         }
         raiseMax(outputPeak, to: loudest)
         if loudest > 1 { clipCount.wrappingAdd(1, ordering: .relaxed) }
+    }
+
+    private func limit(
+        _ outputs: UnsafeMutableAudioBufferListPointer, channels: Int, slots: Int, frames: Int
+    ) -> Bool {
+        limiter.beginBlock()
+        for channel in 0..<channels where carriesMix[channel] {
+            guard let base = outputs[Int(outputBuffer[channel])].mData?
+                .assumingMemoryBound(to: Float.self) else { continue }
+            limiter.addLane(base + Int(outputOffset[channel]), stride: Int(outputStride[channel]))
+        }
+        let engaged = limiting.load(ordering: .relaxed) && hasBoostedSlot(slots)
+        return limiter.process(frames: frames, engaged: engaged)
+    }
+
+    private func hasBoostedSlot(_ slots: Int) -> Bool {
+        for slot in 0..<slots
+        where targets[slot].load(ordering: .relaxed) > 1
+            || current[slot].load(ordering: .relaxed) > Self.boostedGainThreshold {
+            return true
+        }
+        return false
     }
 
     private func raiseMax(_ cell: borrowing Atomic<Float>, to value: Float) {

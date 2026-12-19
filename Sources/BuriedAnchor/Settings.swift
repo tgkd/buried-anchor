@@ -59,6 +59,13 @@ struct SettingsView: View {
         )
     }
 
+    private var limitBoostBinding: Binding<Bool> {
+        Binding(
+            get: { model.limitBoost },
+            set: { model.limitBoost = $0 }
+        )
+    }
+
     private var perAppOutputBinding: Binding<Bool> {
         Binding(
             get: { model.perAppOutput },
@@ -91,10 +98,20 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle("Limit peaks when boosting", isOn: limitBoostBinding)
+                Text(
+                    "Turns the controlled mix down briefly when a boosted peak would clip. "
+                        + "Acts only while an app is above 100%, and then delays controlled apps by "
+                        + "\(BoostLimiter.lookaheadMilliseconds) ms."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
                 Toggle("Soft saturation", isOn: softClipBinding)
                 Text(
                     "Soft saturation rounds off the controlled mix above 70% of full scale, "
-                        + "including signals below clipping. Off, peaks are clipped at full scale. "
+                        + "including signals below clipping. With both on, the limiter works first. "
+                        + "With both off, peaks are clipped at full scale. "
                         + "This affects controlled apps only."
                 )
                 .font(.caption)
