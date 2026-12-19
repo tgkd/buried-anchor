@@ -25,7 +25,8 @@ Click the menu-bar icon. Every app that is playing or played in the last few min
 with a slider, and so does a running app with a saved volume. Apps that are not running are
 hidden; their saved volume applies again when they play.
 
-- Drag the slider to set the app's volume. Double-click it to return to 100%.
+- Drag the slider to set the app's volume. Double-click it to return to 100%. Lower volumes apply at
+  once; an increase can take a moment, for example when you first boost an app or switch outputs.
 - The mute button mutes the app and later restores its previous volume.
 - Click × on a row that is not playing, or right-click a row and choose Reset, to forget the app's
   saved setting and remove the row.
@@ -36,6 +37,10 @@ Settings are remembered per app. iOS Simulator apps are remembered by bundle ID,
 survives reinstalling the app. Settings also offers launch at login, optional soft saturation
 for the controlled mix, and hiding the menu-bar icon. While the icon is hidden, open Buried Anchor
 again from Finder or Spotlight to bring it back.
+
+**Limit peaks when boosting**, on by default, turns the controlled mix down briefly when a boosted
+peak would clip. It acts only while an app is above 100%, and then delays all controlled apps by a
+few milliseconds. Turn it off in Settings to boost without the delay; loud peaks can then distort.
 
 ## Short notification sounds
 
@@ -59,7 +64,11 @@ and 10 MB. Direct playback does not require system audio recording permission.
   interruption, and the very start of a sound can slip through before control takes over.
   The mixer waits before capturing new helper processes to prevent system audio freezes.
   A short sound from an external player can finish during this wait.
-- If control fails, the app plays at its normal volume rather than the requested one.
+- If control fails, an app set above 0% plays at its normal volume rather than the requested one. If
+  the mixer stops delivering sound, it restarts by itself a few times first, so the app can be silent
+  for a few seconds. If that does not help, move the app's slider to try again.
+- The peak limiter acts only while an app is boosted. Several apps at 100% or below can still clip
+  together, and apps the mixer does not control are never limited.
 
 ## Troubleshooting
 
