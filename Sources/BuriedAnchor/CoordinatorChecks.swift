@@ -428,7 +428,8 @@ enum CoordinatorChecks {
 
         do {
             let hardware = FakeAudioHardware()
-            let core = AudioCoordinator(hardware: hardware)
+            var time: TimeInterval = 0
+            let core = AudioCoordinator(hardware: hardware, now: { time })
             hardware.routes[11] = []
             core.setGain(0, key: a, members: [11])
             core.reconcile()
@@ -451,7 +452,8 @@ enum CoordinatorChecks {
             core.reconcile()
             check(core.taps[a] != nil, "returning to idle restores the muted tap")
             core.syncMembers([], key: a)
-            core.reconcile()
+            time = ChurnPolicy.standard.retireGrace
+            core.tick()
             check(core.taps[a] == nil && hardware.taps.isEmpty && core.controls[a] == .waiting,
                   "an app that quit releases its tap and waits")
             core.shutdown()
@@ -459,7 +461,8 @@ enum CoordinatorChecks {
 
         do {
             let hardware = FakeAudioHardware()
-            let core = AudioCoordinator(hardware: hardware)
+            var time: TimeInterval = 0
+            let core = AudioCoordinator(hardware: hardware, now: { time })
             hardware.deadMembers = [99]
             core.setGain(0.5, key: a, members: [11])
             core.setGain(0, key: b, members: [99])
@@ -475,9 +478,14 @@ enum CoordinatorChecks {
             hardware.deadMembers = [12]
             core.setGain(0.5, key: a, members: [11, 13])
             core.reconcile()
-            check(core.running && core.taps[a]?.members == [11, 13] && core.taps[b] == nil
-                  && core.controls[b] == .waiting && core.lastError == nil,
+            check(core.running && core.taps[a]?.members == [11, 13] && core.taps[b]?.members == []
+                  && core.requests[b]?.members == [] && core.controls[b] == .muted && core.lastError == nil,
                   "a member dying after capture is pruned by the mute guard")
+            time = ChurnPolicy.standard.retireGrace
+            core.tick()
+            check(core.running && core.taps[b] == nil && hardware.taps.count == 1
+                  && core.controls[b] == .waiting && core.lastError == nil,
+                  "an app whose members died loses its tap after the grace and waits")
             hardware.deadMembers = []
             hardware.rejectedMembers = [13]
             core.invalidate()

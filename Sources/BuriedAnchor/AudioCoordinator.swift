@@ -31,10 +31,25 @@ struct EngineSnapshot: Sendable {
     var devices: [OutputDevice] = []
 }
 
+struct ChurnPolicy: Equatable, Sendable {
+    var retireGrace: TimeInterval
+    var attachesMembersLive: Bool
+
+    static let standard = ChurnPolicy(retireGrace: 3, attachesMembersLive: false)
+    static let liveAttach = ChurnPolicy(retireGrace: 3, attachesMembersLive: true)
+    static let rebuildAlways = ChurnPolicy(retireGrace: 0, attachesMembersLive: false)
+
+    var retiresTaps: Bool { retireGrace > 0 }
+}
+
 final class AudioCoordinator: @unchecked Sendable {
     struct Request: Equatable {
         var gain: Float
         var members: [AudioObjectID]
+    }
+    private struct Retirement {
+        var deadline: TimeInterval
+        var members: Set<AudioObjectID>
     }
     let hardware: AudioHardwareBackend
     let renderer = MixRenderer()
@@ -55,14 +70,18 @@ final class AudioCoordinator: @unchecked Sendable {
     private var idleDeadline: TimeInterval?
     private var prerollUntil: [SourceID: TimeInterval] = [:]
     private var pendingPriming: Set<SourceID> = []
+    private var retired: [SourceID: Retirement] = [:]
+    private let churn: ChurnPolicy
     var retryAt: TimeInterval?
     private var retryIndex = 0
     private var layoutSummary = "-"
     var monitor = RenderMonitor()
     let now: () -> TimeInterval
 
-    init(hardware: AudioHardwareBackend, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+    init(hardware: AudioHardwareBackend, churn: ChurnPolicy = .standard,
+         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.hardware = hardware
+        self.churn = churn
         self.now = now
     }
 
@@ -73,6 +92,10 @@ final class AudioCoordinator: @unchecked Sendable {
         guard old != request else { return }
         DiagnosticLog.record("control.request", "source=\(key.raw) old=\(String(describing: old)) gain=\(gain) members=\(request.members)")
         requests[key] = request
+        endRetirements(claimedBy: key, members: request.members)
+        if gain == 1 { endRetirement(key) }
+        if old?.gain == gain, gain != 1,
+           pruneInPlace(request, key: key) || attachInPlace(request, key: key) { return }
         if gain == 1 || request.members.isEmpty {
             prerollUntil.removeValue(forKey: key)
         } else if gain == 0 {
@@ -90,7 +113,7 @@ final class AudioCoordinator: @unchecked Sendable {
                     try applyTap(&tap)
                 }
                 pushGain(key)
-                controls[key] = gain == 0 ? .muted : (running ? .rendering : .held)
+                controls[key] = controlState(key)
                 updateActivity(playing)
                 if gain == 0, !hasAudiblePlayback { idleDeadline = now() }
                 if running && !wantsIO { dirty = true }
@@ -106,6 +129,113 @@ final class AudioCoordinator: @unchecked Sendable {
         setGain(request.gain, key: key, members: members)
     }
 
+    private func pruneInPlace(_ request: Request, key: SourceID) -> Bool {
+        guard churn.retiresTaps, lastError == nil, var tap = taps[key],
+              Set(request.members).isStrictSubset(of: tap.members) else { return false }
+        let held = Set(tap.members)
+        tap.members = request.members
+        do {
+            try applyTap(&tap)
+        } catch let failure as AudioFailure where failure.staleMembership {
+            return false
+        } catch {
+            recordFailure(error)
+            return false
+        }
+        if tap.members.isEmpty {
+            retire(key, holding: held)
+            if retirementEnded(key) { dirty = true }
+            controls[key] = controlState(key)
+        } else {
+            DiagnosticLog.record("tap.membersPruned", "source=\(key.raw) removed=\(held.subtracting(tap.members).sorted()) members=\(tap.members)")
+        }
+        updateActivity(playing)
+        revision += 1
+        return true
+    }
+
+    private func attachInPlace(_ request: Request, key: SourceID) -> Bool {
+        guard churn.attachesMembersLive, lastError == nil, !dirty, running || priming, order.contains(key),
+              let route, var tap = taps[key], !Set(request.members).isSubset(of: tap.members),
+              !taps.contains(where: { $0.key != key && !Set($0.value.members).isDisjoint(with: request.members) })
+        else { return false }
+        let routes = inspectRoutes(request, output: route)
+        guard routes.supported, routes.members == request.members else { return false }
+        tap.members = request.members
+        do {
+            try applyTap(&tap)
+        } catch let failure as AudioFailure where failure.staleMembership {
+            return false
+        } catch {
+            recordFailure(error)
+            return false
+        }
+        guard tap.members == request.members else {
+            requests[key] = request
+            return false
+        }
+        rejoin(key, live: true)
+        prerollUntil[key] = now() + 1.5
+        controls[key] = controlState(key)
+        updateActivity(playing)
+        revision += 1
+        return true
+    }
+
+    private func retire(_ key: SourceID, holding members: Set<AudioObjectID>) {
+        let claimed = requests.contains { $0.key != key && !members.isDisjoint(with: $0.value.members) }
+        let deadline: TimeInterval = claimed ? -.infinity : now() + churn.retireGrace
+        retired[key] = Retirement(deadline: deadline, members: members)
+        prerollUntil.removeValue(forKey: key)
+        pendingPriming.remove(key)
+        DiagnosticLog.record("tap.retiring", "source=\(key.raw) members=\(members.sorted()) until=\(deadline)")
+    }
+
+    private func rejoin(_ key: SourceID, live: Bool) {
+        guard retired.removeValue(forKey: key) != nil else { return }
+        DiagnosticLog.record("tap.rejoined", "source=\(key.raw) members=\(taps[key]?.members ?? []) live=\(live)")
+    }
+
+    private func endRetirement(_ key: SourceID) {
+        retired[key]?.deadline = -.infinity
+    }
+
+    private func endRetirements(claimedBy key: SourceID, members: [AudioObjectID]) {
+        for (other, retirement) in retired where other != key && !retirement.members.isDisjoint(with: members) {
+            endRetirement(other)
+            dirty = true
+        }
+    }
+
+    private func retirementEnded(_ key: SourceID) -> Bool {
+        retired[key].map { $0.deadline <= now() } ?? false
+    }
+
+    private func keepsEmptyTap(_ key: SourceID, output: OutputRoute, lost: Set<AudioObjectID>) -> Bool {
+        guard churn.retiresTaps, let tap = taps[key], tap.route == output.uid, tap.stream == output.stream,
+              !retirementEnded(key) else { return false }
+        if retired[key] == nil || !lost.isEmpty {
+            retire(key, holding: lost.union(retired[key]?.members ?? []))
+        }
+        return !retirementEnded(key)
+    }
+
+    private func forgetTap(_ key: SourceID) {
+        taps.removeValue(forKey: key)
+        if retired.removeValue(forKey: key) != nil {
+            DiagnosticLog.record("tap.retired", "source=\(key.raw)")
+        }
+    }
+
+    private func canPlay(_ request: Request) -> Bool {
+        !churn.retiresTaps || !request.members.isEmpty
+    }
+
+    private func controlState(_ key: SourceID) -> SourceControlState {
+        if requests[key]?.gain == 0 { return .muted }
+        return running && retired[key] == nil ? .rendering : .held
+    }
+
     func release(_ keys: [SourceID]) {
         DiagnosticLog.record("control.release", keys.map(\.raw).sorted().joined(separator: ","))
         for key in keys {
@@ -113,6 +243,7 @@ final class AudioCoordinator: @unchecked Sendable {
             controls.removeValue(forKey: key)
             prerollUntil.removeValue(forKey: key)
             pendingPriming.remove(key)
+            endRetirement(key)
         }
         dirty = true
     }
@@ -122,7 +253,9 @@ final class AudioCoordinator: @unchecked Sendable {
             DiagnosticLog.record("control.activity", "playing=\(keys.map(\.raw).sorted()) running=\(running)")
         }
         playing = keys
-        let needed = requests.contains { key, request in request.gain > 0 && request.gain != 1 && keys.contains(key) }
+        let needed = requests.contains { key, request in
+            request.gain > 0 && request.gain != 1 && keys.contains(key) && canPlay(request)
+        }
         if needed {
             idleDeadline = nil
             if !running, lastError == nil { dirty = true }
@@ -137,25 +270,29 @@ final class AudioCoordinator: @unchecked Sendable {
             if let request = requests[key], request.gain == 1 || request.members.isEmpty { continue }
             prerollUntil[key] = now() + 1.5
         }
-        if !running, lastError == nil { dirty = true }
+        let primedInPlace = churn.attachesMembersLive && priming
+        if !running, !primedInPlace, lastError == nil { dirty = true }
     }
 
     var hasAudiblePlayback: Bool {
         requests.contains { key, value in
-            value.gain > 0 && value.gain != 1 && taps[key] != nil && playing.contains(key)
+            value.gain > 0 && value.gain != 1 && taps[key] != nil && playing.contains(key) && canPlay(value)
         }
     }
 
     var wantsIO: Bool {
         let controlled = requests.filter { key, value in value.gain != 1 && taps[key] != nil }
         guard !controlled.isEmpty else { return false }
-        if controlled.contains(where: { key, value in value.gain > 0 && (prerollUntil[key] ?? 0) > now() }) { return true }
-        if controlled.contains(where: { key, value in value.gain > 0 && playing.contains(key) }) { return true }
+        let playable = controlled.filter { canPlay($0.value) }
+        if playable.contains(where: { key, value in value.gain > 0 && (prerollUntil[key] ?? 0) > now() }) { return true }
+        if playable.contains(where: { key, value in value.gain > 0 && playing.contains(key) }) { return true }
         return running && (idleDeadline.map { now() < $0 } ?? false)
     }
 
     private var wantsPriming: Bool {
-        requests.contains { key, value in value.gain == 0 && taps[key] != nil && (prerollUntil[key] ?? 0) > now() }
+        requests.contains { key, value in
+            value.gain == 0 && taps[key] != nil && canPlay(value) && (prerollUntil[key] ?? 0) > now()
+        }
     }
 
     func invalidate(reason: String = "external") {
@@ -211,6 +348,7 @@ final class AudioCoordinator: @unchecked Sendable {
             DiagnosticLog.record("control.primingDone", "wantsIO=\(wantsIO)")
             dirty = true
         }
+        if lastError == nil, retired.keys.contains(where: retirementEnded) { dirty = true }
         superviseRendering()
         reconcile()
     }
@@ -222,6 +360,7 @@ final class AudioCoordinator: @unchecked Sendable {
         var guarded = false
         var refused: [SourceID: String] = [:]
         var disconnected: Set<SourceID> = []
+        let held = taps.mapValues(\.members)
         do {
             for key in sortedTapKeys {
                 do {
@@ -239,7 +378,7 @@ final class AudioCoordinator: @unchecked Sendable {
             route = output
             for key in disconnected.sorted(by: { $0.raw < $1.raw }) {
                 try hardware.destroyTap(taps[key]!.id)
-                taps.removeValue(forKey: key)
+                forgetTap(key)
                 pendingPriming.insert(key)
                 DiagnosticLog.record("graph.tapReplaced", "source=\(key.raw) newOutput=\(output.uid)")
             }
@@ -249,7 +388,15 @@ final class AudioCoordinator: @unchecked Sendable {
                 guard request.gain != 1 else { controls[key] = .bypassed; continue }
                 let routes = inspectRoutes(request, output: output)
                 if routes.members != request.members { requests[key]?.members = routes.members }
-                guard !routes.members.isEmpty else { controls[key] = .waiting; continue }
+                guard !routes.members.isEmpty else {
+                    let lost = Set(request.members).union(held[key] ?? [])
+                    if refused[key] == nil, keepsEmptyTap(key, output: output, lost: lost) {
+                        eligible[key] = requests[key]
+                    } else {
+                        controls[key] = .waiting
+                    }
+                    continue
+                }
                 if let reason = refused[key] {
                     controls[key] = .failed("Volume could not be applied; direct playback restored (\(reason))")
                     continue
@@ -264,19 +411,21 @@ final class AudioCoordinator: @unchecked Sendable {
             for key in sortedTapKeys where eligible[key] == nil {
                 if refused[key] == nil { try setBehavior(.unmuted, key: key) }
                 try hardware.destroyTap(taps[key]!.id)
-                taps.removeValue(forKey: key)
+                forgetTap(key)
             }
             for key in eligible.keys.sorted(by: { $0.raw < $1.raw }) {
                 guard let tap = taps[key], tap.route != output.uid || tap.stream != output.stream else { continue }
                 try hardware.destroyTap(tap.id)
-                taps.removeValue(forKey: key)
+                forgetTap(key)
                 pendingPriming.insert(key)
                 DiagnosticLog.record("graph.tapMoved", "source=\(key.raw) from=\(tap.route) to=\(output.uid)")
             }
             for key in eligible.keys.sorted(by: { $0.raw < $1.raw }) {
                 let request = eligible[key]!
+                let reused = taps[key] != nil
                 do {
                     if var tap = taps[key] {
+                        if retired[key] != nil, !request.members.isEmpty, request.gain == 0 { pendingPriming.insert(key) }
                         tap.members = request.members
                         tap.route = output.uid
                         tap.stream = output.stream
@@ -299,15 +448,18 @@ final class AudioCoordinator: @unchecked Sendable {
                         if request.gain == 0 { pendingPriming.insert(key) }
                         try applyTap(&tap)
                     }
-                    if let tap = taps[key], tap.members.isEmpty {
+                    if let tap = taps[key], !tap.members.isEmpty {
+                        rejoin(key, live: false)
+                    } else if let tap = taps[key],
+                              !reused || !keepsEmptyTap(key, output: output, lost: Set(request.members)) {
                         try hardware.destroyTap(tap.id)
-                        taps.removeValue(forKey: key)
+                        forgetTap(key)
                         controls[key] = .waiting
                     }
                 } catch let failure as AudioFailure where failure.staleMembership {
                     if let tap = taps[key] {
                         try hardware.destroyTap(tap.id)
-                        taps.removeValue(forKey: key)
+                        forgetTap(key)
                     }
                     controls[key] = .failed("Volume could not be applied; direct playback restored (\(failure.message))")
                     log.error("tap for \(key.raw, privacy: .public) rejected: \(failure.message, privacy: .public)")
@@ -327,7 +479,7 @@ final class AudioCoordinator: @unchecked Sendable {
                 }
             }
             for key in order {
-                controls[key] = requests[key]?.gain == 0 ? .muted : (running ? .rendering : .held)
+                controls[key] = controlState(key)
             }
             pendingPriming.removeAll()
             lastError = nil
@@ -461,6 +613,7 @@ final class AudioCoordinator: @unchecked Sendable {
         running = false
         priming = false
         taps.removeAll()
+        retired.removeAll()
         order.removeAll()
         renderer.clearSlots()
         requests.removeAll()
@@ -489,7 +642,7 @@ final class AudioCoordinator: @unchecked Sendable {
             for key in sortedTapKeys {
                 try setBehavior(.unmuted, key: key)
                 try hardware.destroyTap(taps[key]!.id)
-                taps.removeValue(forKey: key)
+                forgetTap(key)
             }
         } catch { recordFailure(error) }
         order = sortedTapKeys
@@ -512,7 +665,7 @@ final class AudioCoordinator: @unchecked Sendable {
         }
         + sortedTapKeys.map { key in
             let tap = taps[key]!
-            return "tap \(key.raw) id=\(tap.id) members=\(tap.members) route=\(tap.route) mute=\(behaviorName(tap.behavior)) state=\(String(describing: controls[key]))"
+            return "tap \(key.raw) id=\(tap.id) members=\(tap.members) route=\(tap.route) mute=\(behaviorName(tap.behavior)) state=\(String(describing: controls[key])) retiredUntil=\(String(describing: retired[key]?.deadline))"
         }
         return lines + monitorDiagnostics()
     }
