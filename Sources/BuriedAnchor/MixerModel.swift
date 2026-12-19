@@ -19,6 +19,7 @@ final class MixerModel {
         var controlState: SourceControlState = .bypassed
     }
 
+    let hookSounds: HookSounds
     private(set) var rows: [Row] = []
     private(set) var permission: CapturePermission = .unknown(noErr)
     private(set) var clipping = false
@@ -77,7 +78,9 @@ final class MixerModel {
     private static let softClipKey = "softClip"
 
     init() {
-        percents = Self.loadPercents(Self.defaultsKey)
+        let saved = Self.loadPercents(Self.defaultsKey)
+        hookSounds = HookSounds(initialPercent: saved[.executable("/usr/bin/afplay")] ?? 100)
+        percents = saved
         premute = Self.loadPercents(Self.premuteKey)
         softClip = UserDefaults.standard.bool(forKey: Self.softClipKey)
         launchAtLogin = LoginItem.isEnabled
@@ -424,6 +427,7 @@ final class MixerModel {
     }
 
     private func onTick() {
+        hookSounds.removeFinished()
         tick += 1
         if tick % 10 == 0 {
             refreshList()

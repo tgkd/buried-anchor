@@ -61,7 +61,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             SelfTest.run(model: model)
             return
         }
+        model.hookSounds.saveInitialVolume()
         model.start()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard !SelfTest.isRequested else { return }
+        for url in urls { model.hookSounds.play(url) }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -92,8 +98,15 @@ struct MixerPanel: View {
                 engineNotice(error)
             }
 
+            let sounds = model.hookSounds
+            VolumeRow(
+                name: "Hook sounds", image: NSImage(systemSymbolName: "bell.fill", accessibilityDescription: nil),
+                isPlaying: sounds.isPlaying, percent: sounds.percent, maximum: 100,
+                setPercent: sounds.setPercent, toggleMute: sounds.toggleMute
+            )
+            Divider()
             if model.rows.isEmpty {
-                Text("No apps are playing audio.")
+                Text("No other apps are playing audio.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -145,7 +158,7 @@ struct MixerPanel: View {
             Image(systemName: "lock.fill")
             VStack(alignment: .leading, spacing: 2) {
                 Text("System audio recording is off").font(.callout.weight(.medium))
-                Text("Volume changes will do nothing until it is allowed.")
+                Text("Other apps need capture permission for volume control.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -211,14 +224,31 @@ struct AppRow: View {
     let row: MixerModel.Row
     let model: MixerModel
 
-    private var percentBinding: Binding<Double> {
-        Binding(
-            get: { row.percent },
-            set: { model.setPercent($0, for: row.id) }
+    var body: some View {
+        VolumeRow(
+            name: row.name, image: row.icon, isPlaying: row.isPlaying, percent: row.percent,
+            maximum: 150, controlState: row.controlState,
+            setPercent: { model.setPercent($0, for: row.id) },
+            toggleMute: { model.toggleMute(row.id) },
+            reset: { model.reset(row.id) },
+            canReset: row.isControlled || model.savedPercent(for: row.id) != nil
         )
     }
+}
 
-    private var isMuted: Bool { row.percent == 0 }
+struct VolumeRow: View {
+    let name: String
+    let image: NSImage?
+    let isPlaying: Bool
+    let percent: Double
+    let maximum: Double
+    var controlState: SourceControlState = .bypassed
+    let setPercent: (Double) -> Void
+    let toggleMute: () -> Void
+    var reset: (() -> Void)?
+    var canReset = false
+
+    private var isMuted: Bool { percent == 0 }
 
     private let iconSize: CGFloat = 20
     private let rowHeight: CGFloat = 28
@@ -227,23 +257,23 @@ struct AppRow: View {
         HStack(alignment: .center, spacing: 8) {
             icon
             HStack(alignment: .center, spacing: 6) {
-                Text(row.name)
+                Text(name)
                     .font(.callout)
                     .lineLimit(1)
-                    .foregroundStyle(row.isPlaying ? .primary : .secondary)
-                if row.controlState.needsAttention {
+                    .foregroundStyle(isPlaying ? .primary : .secondary)
+                if controlState.needsAttention {
                     Image(systemName: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
-                        .help(row.controlState.notice ?? "Volume has not been applied")
-                        .accessibilityLabel(row.controlState.notice ?? "Volume has not been applied")
+                        .help(controlState.notice ?? "Volume has not been applied")
+                        .accessibilityLabel(controlState.notice ?? "Volume has not been applied")
                 }
-                PlayingIndicator(isPlaying: row.isPlaying)
+                PlayingIndicator(isPlaying: isPlaying)
                 Spacer(minLength: 0)
             }
             .frame(width: 130, height: rowHeight, alignment: .leading)
 
             Button {
-                model.toggleMute(row.id)
+                toggleMute()
             } label: {
                 Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .frame(width: 16, height: rowHeight)
@@ -253,24 +283,24 @@ struct AppRow: View {
             .font(.caption)
             .foregroundStyle(isMuted ? Color.orange : Color.secondary)
             .help(isMuted ? "Unmute" : "Mute")
-            .accessibilityLabel("\(isMuted ? "Unmute" : "Mute") \(row.name)")
+            .accessibilityLabel("\(isMuted ? "Unmute" : "Mute") \(name)")
 
-            Slider(value: percentBinding, in: 0...150)
-                .accessibilityLabel("\(row.name) volume")
-                .accessibilityValue("\(Int(row.percent)) percent requested")
+            Slider(value: Binding(get: { percent }, set: { setPercent($0) }), in: 0...maximum)
+                .accessibilityLabel("\(name) volume")
+                .accessibilityValue("\(Int(percent)) percent requested")
                 .frame(height: rowHeight)
                 .simultaneousGesture(
-                    TapGesture(count: 2).onEnded { model.setPercent(100, for: row.id) }
+                    TapGesture(count: 2).onEnded { setPercent(100) }
                 )
                 .help("Double-click to snap back to 100%")
 
-            Text("\(Int(row.percent))%")
+            Text("\(Int(percent))%")
                 .font(.caption.monospacedDigit())
                 .frame(width: 38, height: rowHeight, alignment: .trailing)
-                .foregroundStyle(row.percent > 100 ? .orange : .primary)
+                .foregroundStyle(percent > 100 ? .orange : .primary)
 
             Button {
-                model.reset(row.id)
+                reset?()
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .semibold))
@@ -280,24 +310,26 @@ struct AppRow: View {
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
             .help("Reset to 100% and remove from the list")
-            .accessibilityLabel("Remove \(row.name)")
-            .opacity(row.isPlaying ? 0 : 1)
-            .disabled(row.isPlaying)
-            .accessibilityHidden(row.isPlaying)
+            .accessibilityLabel("Remove \(name)")
+            .opacity(isPlaying || reset == nil ? 0 : 1)
+            .disabled(isPlaying || reset == nil)
+            .accessibilityHidden(isPlaying || reset == nil)
         }
         .frame(height: rowHeight)
         .contentShape(Rectangle())
         .contextMenu {
-            Button(isMuted ? "Unmute" : "Mute") { model.toggleMute(row.id) }
-            Divider()
-            Button("Reset to 100% and stop controlling") { model.reset(row.id) }
-                .disabled(!row.isControlled && model.savedPercent(for: row.id) == nil)
+            Button(isMuted ? "Unmute" : "Mute") { toggleMute() }
+            if let reset {
+                Divider()
+                Button("Reset to 100% and stop controlling", action: reset)
+                    .disabled(!canReset)
+            }
         }
     }
 
     private var icon: some View {
         Group {
-            if let image = row.icon {
+            if let image {
                 Image(nsImage: image).resizable()
             } else {
                 Image(systemName: "app.dashed").resizable().foregroundStyle(.secondary)

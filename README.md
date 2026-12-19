@@ -37,12 +37,28 @@ survives reinstalling the app. Settings also offers launch at login, optional so
 for the controlled mix, and hiding the menu-bar icon. While the icon is hidden, open Buried Anchor
 again from Finder or Spotlight to bring it back.
 
+## Short notification sounds
+
+Use **Hook sounds** in the mixer to set the volume of short audio files before playback.
+To play a clip from a script, use this command.
+
+```sh
+open -g -a /Applications/BuriedAnchor.app "$clip"
+```
+
+This starts Buried Anchor if necessary. The slider initially uses the saved standalone
+`afplay` volume, capped at 100%. After that, it keeps its own setting. Mute skips playback.
+Requests for the same file while it plays are ignored. Use local files up to 30 seconds
+and 10 MB. Direct playback does not require system audio recording permission.
+
 ## Limitations
 
 - Only apps playing through the default output with a mono or stereo device are controlled. Others
   are shown as unsupported and left alone.
 - Changing which apps are controlled, or switching output devices, can cause a brief audio
   interruption, and the very start of a sound can slip through before control takes over.
+  The mixer waits before capturing new helper processes to prevent system audio freezes.
+  A short sound from an external player can finish during this wait.
 - If control fails, the app plays at its normal volume rather than the requested one.
 
 ## Troubleshooting

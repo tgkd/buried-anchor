@@ -9,6 +9,11 @@ The app controls volume by capturing an app's output with public Core Audio proc
 suppressing the original path, and rendering the captured samples at the requested gain through a
 private aggregate. It installs no driver and does not change a native per-process volume.
 
+Scripts can send short audio files to the app through LaunchServices. HookSounds sets the
+player volume before playback. ProcessRegistry excludes our own process from both discovery
+paths, so these clips never join the capture graph. Keep this path independent of capture
+permission and helper settling.
+
 ## Build, signing, launch
 
 Use the Makefile. `local.mk` (gitignored) supplies a stable signing identity; `make identities`

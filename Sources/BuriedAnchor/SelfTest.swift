@@ -146,9 +146,44 @@ enum SelfTest {
         note("=== render ===")
         checkLayoutResolution()
         checkRendering()
+        checkHookSounds()
         CoordinatorChecks.run { condition, name in expect(condition, name, name) }
         DiagnosticLogChecks.run { condition, name in expect(condition, name, name) }
         finish(nil)
+    }
+
+    private static func checkHookSounds() {
+        final class Player: ClipPlayer {
+            var volume: Float = 1
+            var isPlaying = false
+            var starts: [Float] = []
+
+            func play() -> Bool {
+                starts.append(volume)
+                isPlaying = true
+                return true
+            }
+        }
+
+        let suite = "HookSounds-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let sounds = HookSounds(defaults: defaults, initialPercent: 26)
+        let player = Player()
+        let clip = URL(fileURLWithPath: "/clip.aiff")
+        sounds.play(clip) { _ in player }
+        sounds.play(clip) { _ in player }
+        expect(player.starts == [0.26], "clip starts once at saved gain", "wrong clip start gain or duplicate")
+        sounds.toggleMute()
+        expect(player.volume == 0, "mute active clip", "active clip still audible")
+        player.isPlaying = false
+        sounds.removeFinished()
+        let restored = HookSounds(defaults: defaults, initialPercent: 100)
+        restored.play(clip) { _ in player }
+        expect(!sounds.isPlaying && player.starts.count == 1, "skip muted clip", "muted clip started")
+        restored.toggleMute()
+        restored.play(clip) { _ in player }
+        expect(player.starts == [0.26, 0.26], "restore clip gain", "clip gain lost after mute")
     }
 
     private static func checkLayoutResolution() {
