@@ -232,7 +232,80 @@ struct AppRow: View {
             toggleMute: { model.toggleMute(row.id) },
             reset: { model.reset(row.id) },
             canReset: row.isControlled || model.savedPercent(for: row.id) != nil
+                || model.destination(for: row.id) != .systemDefault,
+            output: output
         )
+    }
+
+    private var output: OutputChoice? {
+        guard model.perAppOutput else { return nil }
+        let selection = model.destination(for: row.id)
+        let selectedDevice: OutputDevice? = switch selection {
+        case .systemDefault: nil
+        case .device(let uid):
+            model.outputDevices.first { $0.uid == uid }
+                ?? OutputDevice(uid: uid, name: model.outputName(for: uid), isSupported: false)
+        }
+        return OutputChoice(
+            selection: selection, selectedDevice: selectedDevice, connectedDevices: model.outputDevices,
+            select: { model.setDestination($0, for: row.id) }
+        )
+    }
+}
+
+struct OutputChoice {
+    let selection: OutputDestination
+    let selectedDevice: OutputDevice?
+    let connectedDevices: [OutputDevice]
+    let select: (OutputDestination) -> Void
+
+    var disconnectedDevice: OutputDevice? {
+        guard let selectedDevice, !connectedDevices.contains(where: { $0.uid == selectedDevice.uid }) else { return nil }
+        return selectedDevice
+    }
+}
+
+struct OutputMenu: View {
+    let choice: OutputChoice
+
+    var body: some View {
+        Menu("Output") {
+            entry("System default", destination: .systemDefault)
+            ForEach(choice.connectedDevices) { device in
+                entry(
+                    device.isSupported ? device.name : "\(device.name) (not supported)",
+                    destination: .device(uid: device.uid)
+                )
+                .disabled(!device.isSupported)
+            }
+            if let device = choice.disconnectedDevice {
+                entry("\(device.name) (unavailable)", destination: .device(uid: device.uid))
+                    .disabled(true)
+            }
+        }
+    }
+
+    private func entry(_ title: String, destination: OutputDestination) -> some View {
+        Toggle(title, isOn: Binding(
+            get: { choice.selection == destination },
+            set: { _ in choice.select(destination) }
+        ))
+    }
+}
+
+struct OutputIndicator: View {
+    let device: OutputDevice
+
+    private var label: String {
+        device.isSupported ? "Output: \(device.name)" : "Output unavailable: \(device.name)"
+    }
+
+    var body: some View {
+        Image(systemName: "hifispeaker")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .help(label)
+            .accessibilityLabel(label)
     }
 }
 
@@ -247,6 +320,7 @@ struct VolumeRow: View {
     let toggleMute: () -> Void
     var reset: (() -> Void)?
     var canReset = false
+    var output: OutputChoice?
 
     private var isMuted: Bool { percent == 0 }
 
@@ -266,6 +340,9 @@ struct VolumeRow: View {
                         .foregroundStyle(.orange)
                         .help(controlState.notice ?? "Volume has not been applied")
                         .accessibilityLabel(controlState.notice ?? "Volume has not been applied")
+                }
+                if let device = output?.selectedDevice {
+                    OutputIndicator(device: device)
                 }
                 PlayingIndicator(isPlaying: isPlaying)
                 Spacer(minLength: 0)
@@ -319,6 +396,9 @@ struct VolumeRow: View {
         .contentShape(Rectangle())
         .contextMenu {
             Button(isMuted ? "Unmute" : "Mute") { toggleMute() }
+            if let output {
+                OutputMenu(choice: output)
+            }
             if let reset {
                 Divider()
                 Button("Reset to 100% and stop controlling", action: reset)

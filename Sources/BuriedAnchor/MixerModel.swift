@@ -27,6 +27,7 @@ final class MixerModel {
     private(set) var launchAtLogin = false
     private(set) var loginItemNotice: String?
     private(set) var outputDeviceName = "-"
+    private(set) var outputDevices: [OutputDevice] = []
 
     var softClip: Bool {
         didSet {
@@ -58,6 +59,8 @@ final class MixerModel {
     private let engine = TapEngine()
     private var percents: [SourceID: Double] = [:]
     private var premute: [SourceID: Double] = [:]
+    private var savedOutputs: [SourceID: String] = [:]
+    private var knownDeviceNames: [String: String] = [:]
     private var timer: Timer?
     private var processListListener: PropertyListener?
     private var objectOwners: [AudioObjectID: SourceID] = [:]
@@ -92,18 +95,23 @@ final class MixerModel {
     private static let softClipKey = "softClip"
     private static let limitBoostKey = "limitBoost"
     private static let perAppOutputKey = "perAppOutput"
+    private static let savedOutputsKey = "appOutputDevices"
+    private static let deviceNamesKey = "outputDeviceNames"
 
     init() {
         let saved = Self.loadPercents(Self.defaultsKey)
         hookSounds = HookSounds(initialPercent: saved[.executable("/usr/bin/afplay")] ?? 100)
         percents = saved
         premute = Self.loadPercents(Self.premuteKey)
+        savedOutputs = Self.loadDurable(Self.savedOutputsKey)
+        knownDeviceNames = UserDefaults.standard.dictionary(forKey: Self.deviceNamesKey) as? [String: String] ?? [:]
         softClip = UserDefaults.standard.bool(forKey: Self.softClipKey)
         limitBoost = UserDefaults.standard.object(forKey: Self.limitBoostKey) as? Bool ?? true
         perAppOutput = UserDefaults.standard.bool(forKey: Self.perAppOutputKey)
         launchAtLogin = LoginItem.isEnabled
         normalizeStorage(Self.defaultsKey, percents)
         normalizeStorage(Self.premuteKey, premute)
+        normalizeStorage(Self.savedOutputsKey, savedOutputs)
         discovery = DiscoveryWorker { [weak self] generation in
             Task { @MainActor in
                 guard let self, self.discoveryGeneration == generation else { return }
@@ -169,13 +177,44 @@ final class MixerModel {
         persist(percents, forKey: Self.defaultsKey)
         guard let index = rows.firstIndex(where: { $0.id == id }) else { return }
         rows[index].percent = clamped
-        if !permission.isGranted {
-            probePermission("volume")
+        applyUserChange(toRowAt: index, permissionReason: "volume")
+    }
+
+    func destination(for id: SourceID) -> OutputDestination {
+        guard perAppOutput, let uid = savedOutputs[id] else { return .systemDefault }
+        return .device(uid: uid)
+    }
+
+    func outputName(for uid: String) -> String {
+        outputDevices.first { $0.uid == uid }?.name ?? knownDeviceNames[uid] ?? "Unknown device"
+    }
+
+    func setDestination(_ destination: OutputDestination, for id: SourceID) {
+        guard perAppOutput, destination != self.destination(for: id) else { return }
+        switch destination {
+        case .systemDefault:
+            DiagnosticLog.record("user.output", "source=\(id.raw) device=default")
+            savedOutputs.removeValue(forKey: id)
+        case .device(let uid):
+            DiagnosticLog.record("user.output", "source=\(id.raw) device=\(uid)")
+            savedOutputs[id] = uid
+            knownDeviceNames[uid] = outputName(for: uid)
+            UserDefaults.standard.set(knownDeviceNames, forKey: Self.deviceNamesKey)
         }
-        if clamped != 100 {
+        persist(savedOutputs, forKey: Self.savedOutputsKey)
+        guard let index = rows.firstIndex(where: { $0.id == id }) else { return }
+        applyUserChange(toRowAt: index, permissionReason: "output")
+    }
+
+    private func applyUserChange(toRowAt index: Int, permissionReason: String) {
+        let id = rows[index].id
+        if !permission.isGranted {
+            probePermission(permissionReason)
+        }
+        if hasAdjustment(id) {
             _ = claimSlot(for: id, force: true)
         }
-        applyGain(clamped, for: id, objectIDs: settledMembers(rows[index].objectIDs, at: Date()))
+        applyGain(rows[index].percent, for: id, objectIDs: settledMembers(rows[index].objectIDs, at: Date()))
         rows[index].isControlled = engine.isControlled(id)
         rows[index].isActive = engine.isActive(id)
         engineError = engine.lastError
@@ -202,6 +241,8 @@ final class MixerModel {
         persist(percents, forKey: Self.defaultsKey)
         premute.removeValue(forKey: id)
         persist(premute, forKey: Self.premuteKey)
+        savedOutputs.removeValue(forKey: id)
+        persist(savedOutputs, forKey: Self.savedOutputsKey)
         engine.release(id)
         lastLive.removeValue(forKey: id)
         lastPlaying.removeValue(forKey: id)
@@ -257,41 +298,46 @@ final class MixerModel {
     func engineDiagnostics() -> [String] { engine.diagnostics() }
 
     private static func loadPercents(_ key: String) -> [SourceID: Double] {
-        let stored = (UserDefaults.standard.dictionary(forKey: key) as? [String: Double]) ?? [:]
-        var result: [SourceID: Double] = [:]
-        for (raw, value) in stored where value.isFinite {
+        let stored: [SourceID: Double] = loadDurable(key)
+        return stored.filter(\.value.isFinite).mapValues { min(max($0, 0), 150).rounded() }
+    }
+
+    private static func loadDurable<Value>(_ key: String) -> [SourceID: Value] {
+        let stored = (UserDefaults.standard.dictionary(forKey: key) as? [String: Value]) ?? [:]
+        var result: [SourceID: Value] = [:]
+        for (raw, value) in stored {
             let id = SourceID(raw: raw)
             guard id.isDurable else { continue }
             if case .executable(let path) = id, !path.hasPrefix("/") { continue }
             if case .executable(let path) = id, !path.hasPrefix("/Volumes/"),
                !FileManager.default.fileExists(atPath: path) { continue }
-            result[id] = min(max(value, 0), 150).rounded()
+            result[id] = value
         }
         return result
     }
 
-    private func normalizeStorage(_ key: String, _ values: [SourceID: Double]) {
-        let stored = (UserDefaults.standard.dictionary(forKey: key) as? [String: Double]) ?? [:]
+    private func normalizeStorage<Value: Equatable>(_ key: String, _ values: [SourceID: Value]) {
+        let stored = (UserDefaults.standard.dictionary(forKey: key) as? [String: Value]) ?? [:]
         let normalized = Self.encode(values)
         guard stored != normalized else { return }
         log.debug("normalized \(key, privacy: .public): \(stored.count) -> \(normalized.count) entries")
         UserDefaults.standard.set(normalized, forKey: key)
     }
 
-    private static func encode(_ values: [SourceID: Double]) -> [String: Double] {
-        values.reduce(into: [String: Double]()) { result, entry in
+    private static func encode<Value>(_ values: [SourceID: Value]) -> [String: Value] {
+        values.reduce(into: [String: Value]()) { result, entry in
             guard entry.key.isDurable else { return }
             result[entry.key.raw] = entry.value
         }
     }
 
-    private func persist(_ values: [SourceID: Double], forKey key: String) {
+    private func persist<Value>(_ values: [SourceID: Value], forKey key: String) {
         UserDefaults.standard.set(Self.encode(values), forKey: key)
     }
 
     private func applyGain(_ percent: Double, for id: SourceID, objectIDs: [AudioObjectID]) {
         guard permission.isGranted || engine.isControlled(id) else { return }
-        engine.setGain(Float(percent / 100), for: id, objectIDs: objectIDs)
+        engine.setGain(Float(percent / 100), for: id, objectIDs: objectIDs, destination: destination(for: id))
         if engine.isControlled(id) { lastLive[id] = Date() }
     }
 
@@ -314,6 +360,18 @@ final class MixerModel {
     }
 
     private func outputRoutingChanged() {
+        guard started else { return }
+        let now = Date()
+        for row in rows where savedOutputs[row.id] != nil {
+            if hasAdjustment(row.id), !claimSlot(for: row.id) { continue }
+            applyGain(row.percent, for: row.id, objectIDs: settledMembers(row.objectIDs, at: now))
+        }
+        let listed = Set(rows.map(\.id))
+        let unlisted = savedOutputs.keys.filter { !listed.contains($0) }
+        if !unlisted.isEmpty { engine.release(unlisted) }
+        updateSuspension()
+        refreshControlState()
+        refreshList()
     }
 
     func setPanelVisible(_ visible: Bool) {
@@ -332,19 +390,24 @@ final class MixerModel {
     }
 
     private func isHeld(_ key: SourceID) -> Bool {
-        engine.isControlled(key) && percents[key] != nil
+        engine.isControlled(key) && (percents[key] != nil || destination(for: key) != .systemDefault)
+    }
+
+    private func hasAdjustment(_ key: SourceID) -> Bool {
+        (percents[key] ?? 100) != 100 || destination(for: key) != .systemDefault
     }
 
     private func controlState(for row: Row) -> SourceControlState {
         if row.objectIDs.isEmpty { return .bypassed }
         let key = row.id
         let percent = row.percent
-        if percent != 100 && !permission.isGranted {
-            return .failed("System audio permission is required to apply this volume")
+        let adjusted = hasAdjustment(key)
+        if adjusted && !permission.isGranted {
+            return .failed("System audio permission is required to apply this \(percent != 100 ? "volume" : "output")")
         }
         if Float(percent / 100) != engine.gain(for: key) { return .waiting }
         let state = engine.controlState(key)
-        return percent != 100 && state == .bypassed ? .waiting : state
+        return adjusted && state == .bypassed ? .waiting : state
     }
 
     private func refreshControlState() {
@@ -370,7 +433,12 @@ final class MixerModel {
             if rows[index].controlState != state { rows[index].controlState = state }
         }
         if engineError != engine.lastError { engineError = engine.lastError }
+        refreshOutputDevices()
+    }
+
+    private func refreshOutputDevices() {
         if outputDeviceName != engine.outputDeviceName { outputDeviceName = engine.outputDeviceName }
+        if outputDevices != engine.outputDevices { outputDevices = engine.outputDevices }
     }
 
     private func scheduleReconcile() {
@@ -445,12 +513,12 @@ final class MixerModel {
     }
 
     private func isManaged(_ key: SourceID) -> Bool {
-        engine.isControlled(key) || (percents[key].map { $0 != 100 } ?? false)
+        engine.isControlled(key) || hasAdjustment(key)
     }
 
     private func needsRendering(_ key: SourceID) -> Bool {
         let percent = percents[key] ?? Double(engine.gain(for: key)) * 100
-        return percent != 100
+        return percent != 100 || destination(for: key) != .systemDefault
     }
 
     private func onTick() {
@@ -461,9 +529,7 @@ final class MixerModel {
             discovery.forgetTerminated()
         }
         if isMetering { refreshMeters() }
-        if outputDeviceName != engine.outputDeviceName {
-            outputDeviceName = engine.outputDeviceName
-        }
+        refreshOutputDevices()
         if engineError != engine.lastError {
             engineError = engine.lastError
         }
@@ -535,10 +601,9 @@ final class MixerModel {
                 lastLive[group.id] = now
                 continue
             }
-            guard let saved = percents[group.id], saved != 100, !members.isEmpty,
-                  claimSlot(for: group.id)
+            guard hasAdjustment(group.id), !members.isEmpty, claimSlot(for: group.id)
             else { continue }
-            applyGain(saved, for: group.id, objectIDs: members)
+            applyGain(percents[group.id] ?? 100, for: group.id, objectIDs: members)
         }
 
         var next: [Row] = []
@@ -546,7 +611,7 @@ final class MixerModel {
         for group in groups {
             let saved = percents[group.id] ?? 100
             let recent = lastPlaying[group.id].map { now.timeIntervalSince($0) < lingerInterval } ?? false
-            guard group.isPlaying || recent || isHeld(group.id) || saved != 100
+            guard group.isPlaying || recent || isHeld(group.id) || hasAdjustment(group.id)
             else { continue }
             next.append(
                 Row(
@@ -595,13 +660,13 @@ final class MixerModel {
         lastPlaying = lastPlaying.filter { now.timeIntervalSince($0.value) < lingerInterval }
         presentation = presentation.filter {
             liveKeys.contains($0.key) || lastPlaying[$0.key] != nil
-                || percents[$0.key] != nil || engine.isControlled($0.key)
+                || percents[$0.key] != nil || savedOutputs[$0.key] != nil || engine.isControlled($0.key)
         }
         for index in next.indices { next[index].controlState = controlState(for: next[index]) }
         rows = next
         sweepRetention(now)
         engineError = engine.lastError
-        outputDeviceName = engine.outputDeviceName
+        refreshOutputDevices()
         updateSuspension()
     }
 
