@@ -147,7 +147,10 @@ enum SelfTest {
         checkLayoutResolution()
         checkRendering()
         checkHookSounds()
+        LimiterChecks.run({ condition, name in expect(condition, name, name) }, note: { note($0) })
         CoordinatorChecks.run { condition, name in expect(condition, name, name) }
+        ProgressChecks.run({ condition, name in expect(condition, name, name) }, note: { note($0) })
+        RetireChecks.run({ condition, name in expect(condition, name, name) }, note: { note($0) })
         DiagnosticLogChecks.run { condition, name in expect(condition, name, name) }
         finish(nil)
     }

@@ -27,6 +27,7 @@ struct ManagedTap {
 
 protocol AudioHardwareBackend: AnyObject {
     func defaultOutput() throws -> OutputRoute
+    func defaultOutputUID() -> String?
     func outputIsUnavailable(_ uid: String) throws -> Bool
     func outputDevices(_ process: AudioObjectID) throws -> [AudioObjectID]
     func createTap(_ tap: ManagedTap) throws -> AudioObjectID
@@ -83,6 +84,13 @@ final class CoreAudioBackend: AudioHardwareBackend {
         }
         return OutputRoute(id: id, uid: uid, name: id.string(propertyAddress(kAudioObjectPropertyName)) ?? uid,
                            stream: UInt(selected.offset))
+    }
+
+    func defaultOutputUID() -> String? {
+        let id = systemObject.value(propertyAddress(kAudioHardwarePropertyDefaultOutputDevice),
+                                    default: AudioObjectID(kAudioObjectUnknown))
+        guard id != kAudioObjectUnknown else { return nil }
+        return id.string(propertyAddress(kAudioDevicePropertyDeviceUID))
     }
 
     func outputIsUnavailable(_ uid: String) throws -> Bool {
@@ -267,8 +275,9 @@ final class CoreAudioBackend: AudioHardwareBackend {
 
     func createIO(_ aggregate: AudioObjectID, renderer: MixRenderer) throws -> AudioDeviceIOProcID {
         var io: AudioDeviceIOProcID?
+        let epoch = renderer.epoch
         try check(AudioDeviceCreateIOProcIDWithBlock(&io, aggregate, nil) { _, input, _, output, _ in
-            renderer.render(input: input, output: output)
+            renderer.render(input: input, output: output, epoch: epoch)
         }, "Create audio callback")
         guard let io else { throw AudioFailure(message: "HAL returned an invalid audio callback") }
         return io

@@ -32,6 +32,7 @@ final class TapEngine {
     var lastError: String? { snapshot.error }
     var outputDeviceName: String { snapshot.outputName }
     var generation: Int { snapshot.generation }
+    var outputDevices: [OutputDevice] { snapshot.devices }
 
     func start() { stopped = false; loop.start() }
     func shutdown() { stopped = true; loop.stop() }
@@ -39,7 +40,8 @@ final class TapEngine {
     func isActive(_ key: SourceID) -> Bool { controlState(key) == .rendering }
     func controlState(_ key: SourceID) -> SourceControlState { snapshot.controls[key] ?? .bypassed }
     func gain(for key: SourceID) -> Float { snapshot.gains[key] ?? 1 }
-    func setGain(_ gain: Float, for key: SourceID, objectIDs: [AudioObjectID]) {
+    func setGain(_ gain: Float, for key: SourceID, objectIDs: [AudioObjectID],
+                 destination: OutputDestination = .systemDefault) {
         command { $0.setGain(gain, key: key, members: objectIDs) }
     }
     func syncObjectIDs(_ ids: [AudioObjectID], for key: SourceID) {
@@ -50,7 +52,9 @@ final class TapEngine {
     func preRoll(_ keys: Set<SourceID>) { command { $0.preRoll(keys) } }
     func updateActivity(_ keys: Set<SourceID>) { command { $0.updateActivity(keys) } }
     func wake() { command { $0.invalidate(reason: "wake") } }
+    func willSleep() { command { $0.systemWillSleep() } }
     func setSoftClip(_ enabled: Bool) { command { $0.renderer.setSoftClip(enabled) } }
+    func setLimiter(_ enabled: Bool) { command { $0.renderer.setLimiter(enabled) } }
     func takePeak(for key: SourceID) -> Float { pendingPeaks.removeValue(forKey: key) ?? 0 }
     func takeClip() -> Bool { defer { pendingClip = false }; return pendingClip }
     private func command(_ action: @escaping @Sendable (AudioCoordinator) -> Void) {
@@ -130,7 +134,7 @@ private final class AudioControlLoop: @unchecked Sendable {
         let now = ProcessInfo.processInfo.systemUptime
         if now >= nextHeartbeat {
             nextHeartbeat = now + 30
-            DiagnosticLog.record("engine.heartbeat", "callbacks=\(coordinator.renderer.callbackCount) | " + state.joined(separator: " | "))
+            DiagnosticLog.record("engine.heartbeat", "callbacks=\(coordinator.renderer.callbackCount) epoch=\(coordinator.renderer.progress.epoch) epochCallbacks=\(coordinator.renderer.progress.callbacks) frames=\(coordinator.renderer.progress.frames) | " + state.joined(separator: " | "))
             for line in hardware.diagnostics(Array(coordinator.taps.values)) {
                 DiagnosticLog.record("hal.readback", line)
             }

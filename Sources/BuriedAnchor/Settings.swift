@@ -59,6 +59,13 @@ struct SettingsView: View {
         )
     }
 
+    private var perAppOutputBinding: Binding<Bool> {
+        Binding(
+            get: { model.perAppOutput },
+            set: { model.perAppOutput = $0 }
+        )
+    }
+
     var body: some View {
         Form {
             Section {
@@ -89,6 +96,14 @@ struct SettingsView: View {
                     "Soft saturation rounds off the controlled mix above 70% of full scale, "
                         + "including signals below clipping. Off, peaks are clipped at full scale. "
                         + "This affects controlled apps only."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                Toggle("Per-app output (experimental)", isOn: perAppOutputBinding)
+                Text(
+                    "Adds an Output menu to each app's right-click menu. "
+                        + "Not yet verified on hardware; off, every app uses the system default output."
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)

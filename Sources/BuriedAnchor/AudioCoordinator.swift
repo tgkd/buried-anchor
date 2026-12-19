@@ -28,6 +28,7 @@ struct EngineSnapshot: Sendable {
     var outputName = "-"
     var error: String?
     var generation = 0
+    var devices: [OutputDevice] = []
 }
 
 final class AudioCoordinator: @unchecked Sendable {
@@ -54,10 +55,11 @@ final class AudioCoordinator: @unchecked Sendable {
     private var idleDeadline: TimeInterval?
     private var prerollUntil: [SourceID: TimeInterval] = [:]
     private var pendingPriming: Set<SourceID> = []
-    private var retryAt: TimeInterval?
+    var retryAt: TimeInterval?
     private var retryIndex = 0
     private var layoutSummary = "-"
-    private let now: () -> TimeInterval
+    var monitor = RenderMonitor()
+    let now: () -> TimeInterval
 
     init(hardware: AudioHardwareBackend, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.hardware = hardware
@@ -87,7 +89,7 @@ final class AudioCoordinator: @unchecked Sendable {
                     tap.behavior = behavior
                     try applyTap(&tap)
                 }
-                if let slot = order.firstIndex(of: key) { renderer.setGain(gain, slot: slot) }
+                pushGain(key)
                 controls[key] = gain == 0 ? .muted : (running ? .rendering : .held)
                 updateActivity(playing)
                 if gain == 0, !hasAudiblePlayback { idleDeadline = now() }
@@ -138,13 +140,13 @@ final class AudioCoordinator: @unchecked Sendable {
         if !running, lastError == nil { dirty = true }
     }
 
-    private var hasAudiblePlayback: Bool {
+    var hasAudiblePlayback: Bool {
         requests.contains { key, value in
             value.gain > 0 && value.gain != 1 && taps[key] != nil && playing.contains(key)
         }
     }
 
-    private var wantsIO: Bool {
+    var wantsIO: Bool {
         let controlled = requests.filter { key, value in value.gain != 1 && taps[key] != nil }
         guard !controlled.isEmpty else { return false }
         if controlled.contains(where: { key, value in value.gain > 0 && (prerollUntil[key] ?? 0) > now() }) { return true }
@@ -209,6 +211,7 @@ final class AudioCoordinator: @unchecked Sendable {
             DiagnosticLog.record("control.primingDone", "wantsIO=\(wantsIO)")
             dirty = true
         }
+        superviseRendering()
         reconcile()
     }
 
@@ -340,14 +343,14 @@ final class AudioCoordinator: @unchecked Sendable {
         }
     }
 
-    private var sortedTapKeys: [SourceID] { taps.keys.sorted { $0.raw < $1.raw } }
+    var sortedTapKeys: [SourceID] { taps.keys.sorted { $0.raw < $1.raw } }
 
     private func startOutputGraph(_ output: OutputRoute) throws {
         let created = try hardware.createAggregate(output, taps: order.compactMap { taps[$0] })
         aggregate = created
         let layout = try hardware.layout(created, route: output, taps: order.compactMap { taps[$0] })
         order = layout.slots.map(\.key)
-        renderer.apply(layout, gains: order.map { requests[$0]?.gain ?? 1 })
+        renderer.apply(layout, gains: order.map { startGain($0) })
         renderer.configure(sampleRate: layout.sampleRate, framesPerBuffer: hardware.bufferFrames(created))
         layoutSummary = layout.summary
         let createdIO = try hardware.createIO(created, renderer: renderer)
@@ -378,7 +381,7 @@ final class AudioCoordinator: @unchecked Sendable {
         }
     }
 
-    private func setBehavior(_ behavior: CATapMuteBehavior, key: SourceID) throws {
+    func setBehavior(_ behavior: CATapMuteBehavior, key: SourceID) throws {
         guard var tap = taps[key] else { return }
         tap.behavior = behavior
         try applyTap(&tap)
@@ -405,7 +408,7 @@ final class AudioCoordinator: @unchecked Sendable {
         taps[tap.key] = tap
     }
 
-    private func recordFailure(_ error: Error) {
+    func recordFailure(_ error: Error) {
         let reason = (error as? LayoutFault)?.message ?? error.localizedDescription
         var recoveryErrors: [String] = []
         if io == nil {
@@ -433,7 +436,7 @@ final class AudioCoordinator: @unchecked Sendable {
         log.error("audio recovery: \(self.lastError ?? reason, privacy: .public)")
     }
 
-    private func stopGraph() throws {
+    func stopGraph() throws {
         if let aggregate, let io {
             try? hardware.stopIO(aggregate, io)
             try hardware.destroyIO(aggregate, io)
@@ -470,6 +473,7 @@ final class AudioCoordinator: @unchecked Sendable {
         lastError = nil
         retryAt = nil
         retryIndex = 0
+        monitor = RenderMonitor()
         dirty = true
     }
 
@@ -499,7 +503,7 @@ final class AudioCoordinator: @unchecked Sendable {
     }
 
     func diagnostics() -> [String] {
-        ["generation=\(generation) running=\(running) priming=\(priming) aggregate=\(String(describing: aggregate)) io=\(io != nil)",
+        let lines: [String] = ["generation=\(generation) running=\(running) priming=\(priming) aggregate=\(String(describing: aggregate)) io=\(io != nil)",
          "output=\(route?.name ?? "-") device=\(route?.uid ?? "-") layout=\(layoutSummary)", "error=\(lastError ?? "none")",
          "playing=\(playing.map(\.raw).sorted()) wantsIO=\(wantsIO) idleDeadline=\(String(describing: idleDeadline)) retryAt=\(String(describing: retryAt))"]
         + requests.keys.sorted { $0.raw < $1.raw }.map { key in
@@ -510,5 +514,6 @@ final class AudioCoordinator: @unchecked Sendable {
             let tap = taps[key]!
             return "tap \(key.raw) id=\(tap.id) members=\(tap.members) route=\(tap.route) mute=\(behaviorName(tap.behavior)) state=\(String(describing: controls[key]))"
         }
+        return lines + monitorDiagnostics()
     }
 }

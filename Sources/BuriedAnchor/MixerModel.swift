@@ -35,6 +35,20 @@ final class MixerModel {
         }
     }
 
+    var limitBoost: Bool {
+        didSet {
+            UserDefaults.standard.set(limitBoost, forKey: Self.limitBoostKey)
+            engine.setLimiter(limitBoost)
+        }
+    }
+
+    var perAppOutput: Bool {
+        didSet {
+            UserDefaults.standard.set(perAppOutput, forKey: Self.perAppOutputKey)
+            outputRoutingChanged()
+        }
+    }
+
     private struct Presentation {
         let name: String
         let icon: NSImage?
@@ -76,6 +90,8 @@ final class MixerModel {
     private static let defaultsKey = "appVolumePercents"
     private static let premuteKey = "appVolumePremute"
     private static let softClipKey = "softClip"
+    private static let limitBoostKey = "limitBoost"
+    private static let perAppOutputKey = "perAppOutput"
 
     init() {
         let saved = Self.loadPercents(Self.defaultsKey)
@@ -83,6 +99,8 @@ final class MixerModel {
         percents = saved
         premute = Self.loadPercents(Self.premuteKey)
         softClip = UserDefaults.standard.bool(forKey: Self.softClipKey)
+        limitBoost = UserDefaults.standard.object(forKey: Self.limitBoostKey) as? Bool ?? true
+        perAppOutput = UserDefaults.standard.bool(forKey: Self.perAppOutputKey)
         launchAtLogin = LoginItem.isEnabled
         normalizeStorage(Self.defaultsKey, percents)
         normalizeStorage(Self.premuteKey, premute)
@@ -102,6 +120,7 @@ final class MixerModel {
         engine.onUpdate = { [weak self] in self?.refreshControlState() }
         engine.start()
         engine.setSoftClip(softClip)
+        engine.setLimiter(limitBoost)
         installDiscoveryListener()
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
@@ -114,7 +133,12 @@ final class MixerModel {
         }
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
-        ) { _ in DiagnosticLog.record("system.sleep") }
+        ) { [weak self] _ in
+            Task { @MainActor in
+                DiagnosticLog.record("system.sleep")
+                self?.engine.willSleep()
+            }
+        }
         isMetering = SelfTest.isRequested
         refreshList()
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -287,6 +311,9 @@ final class MixerModel {
 
     private func updateSuspension() {
         engine.updateActivity(playingKeys)
+    }
+
+    private func outputRoutingChanged() {
     }
 
     func setPanelVisible(_ visible: Bool) {

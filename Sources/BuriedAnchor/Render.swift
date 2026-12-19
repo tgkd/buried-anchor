@@ -3,9 +3,25 @@ import CoreAudio
 import Foundation
 import Synchronization
 
+struct RenderProgress: Equatable, Sendable {
+    var epoch: UInt64
+    var callbacks: UInt64
+    var frames: UInt64
+}
+
 final class MixRenderer: @unchecked Sendable {
     private let callbacks = Atomic<UInt64>(0)
+    private let epochCell = Atomic<UInt64>(0)
+    private let epochCallbacks = Atomic<UInt64>(0)
+    private let epochFrames = Atomic<UInt64>(0)
+    private let limiting = Atomic<Bool>(false)
     var callbackCount: UInt64 { callbacks.load(ordering: .relaxed) }
+    var epoch: UInt64 { epochCell.load(ordering: .relaxed) }
+    var progress: RenderProgress {
+        RenderProgress(epoch: epochCell.load(ordering: .relaxed),
+                       callbacks: epochCallbacks.load(ordering: .relaxed),
+                       frames: epochFrames.load(ordering: .relaxed))
+    }
     static let maxSlots = 32
     static let maxTapChannels = 2
     static let maxOutputChannels = 64
@@ -80,6 +96,9 @@ final class MixRenderer: @unchecked Sendable {
     func apply(_ layout: GraphLayout, gains: [Float]) {
         layoutFault.store(false, ordering: .relaxed)
         activeSlots.store(0, ordering: .releasing)
+        epochCell.wrappingAdd(1, ordering: .relaxed)
+        epochCallbacks.store(0, ordering: .relaxed)
+        epochFrames.store(0, ordering: .relaxed)
         let slots = min(layout.slots.count, Self.maxSlots)
         for slot in 0..<slots {
             let source = layout.slots[slot]
@@ -116,8 +135,17 @@ final class MixRenderer: @unchecked Sendable {
         targets[slot].store(gain, ordering: .relaxed)
     }
 
+    func gainTarget(slot: Int) -> Float {
+        guard slot >= 0, slot < Self.maxSlots else { return 0 }
+        return targets[slot].load(ordering: .relaxed)
+    }
+
     func setSoftClip(_ enabled: Bool) {
         softClip.store(enabled, ordering: .relaxed)
+    }
+
+    func setLimiter(_ enabled: Bool) {
+        limiting.store(enabled, ordering: .relaxed)
     }
 
     func takePeak(slot: Int) -> Float {
@@ -141,6 +169,14 @@ final class MixRenderer: @unchecked Sendable {
         input: UnsafePointer<AudioBufferList>,
         output: UnsafeMutablePointer<AudioBufferList>
     ) {
+        render(input: input, output: output, epoch: epochCell.load(ordering: .relaxed))
+    }
+
+    func render(
+        input: UnsafePointer<AudioBufferList>,
+        output: UnsafeMutablePointer<AudioBufferList>,
+        epoch: UInt64
+    ) {
         callbacks.wrappingAdd(1, ordering: .relaxed)
         let outputs = UnsafeMutableAudioBufferListPointer(output)
         var frameLimit = Int.max
@@ -152,6 +188,8 @@ final class MixRenderer: @unchecked Sendable {
             vDSP_vclr(data, 1, vDSP_Length(samples))
             frameLimit = min(frameLimit, samples / Int(max(buffer.mNumberChannels, 1)))
         }
+        guard epoch == epochCell.load(ordering: .relaxed) else { return }
+        epochCallbacks.wrappingAdd(1, ordering: .relaxed)
         guard frameLimit > 0, frameLimit != Int.max else { return }
 
         let slots = Int(activeSlots.load(ordering: .acquiring))
@@ -177,6 +215,7 @@ final class MixRenderer: @unchecked Sendable {
             }
         }
         let ramp = coefficient.load(ordering: .relaxed)
+        var mixed = 0
 
         for slot in 0..<slots {
             let index = Int(slotInputBuffer[slot])
@@ -191,6 +230,7 @@ final class MixRenderer: @unchecked Sendable {
             let available = Int(buffer.mDataByteSize) / (MemoryLayout<Float>.size * channels)
             let frames = min(available, frameLimit)
             guard frames > 0 else { continue }
+            mixed = max(mixed, frames)
 
             let from = current[slot].load(ordering: .relaxed)
             let to = from + (targets[slot].load(ordering: .relaxed) - from) * ramp
@@ -220,6 +260,7 @@ final class MixRenderer: @unchecked Sendable {
             current[slot].store(to, ordering: .relaxed)
             raiseMax(slotPeak[slot], to: peak * max(from, to))
         }
+        if mixed > 0 { epochFrames.wrappingAdd(UInt64(mixed), ordering: .relaxed) }
 
         var loudest: Float = 0
         let shaping = softClip.load(ordering: .relaxed)
