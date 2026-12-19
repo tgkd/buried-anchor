@@ -51,7 +51,9 @@ final class AudioCoordinator: @unchecked Sendable {
         var deadline: TimeInterval
         var members: Set<AudioObjectID>
     }
+    private static let retryDelays: [TimeInterval] = [1, 2, 5, 15, 30]
     let hardware: AudioHardwareBackend
+    let sink: OutputDestination
     let renderer = MixRenderer()
     private(set) var requests: [SourceID: Request] = [:]
     private(set) var taps: [SourceID: ManagedTap] = [:]
@@ -61,6 +63,7 @@ final class AudioCoordinator: @unchecked Sendable {
     private(set) var priming = false
     private(set) var generation = 0
     private(set) var route: OutputRoute?
+    private(set) var sinkRoute: OutputRoute?
     private(set) var order: [SourceID] = []
     private(set) var controls: [SourceID: SourceControlState] = [:]
     private(set) var lastError: String?
@@ -73,16 +76,25 @@ final class AudioCoordinator: @unchecked Sendable {
     private var retired: [SourceID: Retirement] = [:]
     private let churn: ChurnPolicy
     var retryAt: TimeInterval?
-    private var retryIndex = 0
+    var retryIndex = 0
     private var layoutSummary = "-"
     var monitor = RenderMonitor()
     let now: () -> TimeInterval
 
-    init(hardware: AudioHardwareBackend, churn: ChurnPolicy = .standard,
+    init(hardware: AudioHardwareBackend, sink: OutputDestination = .systemDefault, churn: ChurnPolicy = .standard,
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.hardware = hardware
+        self.sink = sink
         self.churn = churn
         self.now = now
+    }
+
+    func bypasses(_ gain: Float) -> Bool {
+        sink == .systemDefault && gain == 1
+    }
+
+    var isDrained: Bool {
+        requests.isEmpty && taps.isEmpty && aggregate == nil && io == nil
     }
 
     func setGain(_ gain: Float, key: SourceID, members: [AudioObjectID]) {
@@ -93,10 +105,10 @@ final class AudioCoordinator: @unchecked Sendable {
         DiagnosticLog.record("control.request", "source=\(key.raw) old=\(String(describing: old)) gain=\(gain) members=\(request.members)")
         requests[key] = request
         endRetirements(claimedBy: key, members: request.members)
-        if gain == 1 { endRetirement(key) }
-        if old?.gain == gain, gain != 1,
+        if bypasses(gain) { endRetirement(key) }
+        if old?.gain == gain, !bypasses(gain),
            pruneInPlace(request, key: key) || attachInPlace(request, key: key) { return }
-        if gain == 1 || request.members.isEmpty {
+        if bypasses(gain) || request.members.isEmpty {
             prerollUntil.removeValue(forKey: key)
         } else if gain == 0 {
             if old?.members != request.members {
@@ -105,7 +117,7 @@ final class AudioCoordinator: @unchecked Sendable {
                 prerollUntil.removeValue(forKey: key)
             }
         }
-        if old?.members == request.members, gain != 1, var tap = taps[key], lastError == nil {
+        if old?.members == request.members, !bypasses(gain), var tap = taps[key], lastError == nil {
             do {
                 let behavior: CATapMuteBehavior = gain == 0 || !running ? .muted : .mutedWhenTapped
                 if tap.behavior != behavior {
@@ -254,7 +266,7 @@ final class AudioCoordinator: @unchecked Sendable {
         }
         playing = keys
         let needed = requests.contains { key, request in
-            request.gain > 0 && request.gain != 1 && keys.contains(key) && canPlay(request)
+            request.gain > 0 && !bypasses(request.gain) && keys.contains(key) && canPlay(request)
         }
         if needed {
             idleDeadline = nil
@@ -267,7 +279,7 @@ final class AudioCoordinator: @unchecked Sendable {
     func preRoll(_ keys: Set<SourceID>) {
         DiagnosticLog.record("control.preroll", "sources=\(keys.map(\.raw).sorted()) until=\(now() + 1.5)")
         for key in keys {
-            if let request = requests[key], request.gain == 1 || request.members.isEmpty { continue }
+            if let request = requests[key], bypasses(request.gain) || request.members.isEmpty { continue }
             prerollUntil[key] = now() + 1.5
         }
         let primedInPlace = churn.attachesMembersLive && priming
@@ -276,12 +288,12 @@ final class AudioCoordinator: @unchecked Sendable {
 
     var hasAudiblePlayback: Bool {
         requests.contains { key, value in
-            value.gain > 0 && value.gain != 1 && taps[key] != nil && playing.contains(key) && canPlay(value)
+            value.gain > 0 && !bypasses(value.gain) && taps[key] != nil && playing.contains(key) && canPlay(value)
         }
     }
 
     var wantsIO: Bool {
-        let controlled = requests.filter { key, value in value.gain != 1 && taps[key] != nil }
+        let controlled = requests.filter { key, value in !bypasses(value.gain) && taps[key] != nil }
         guard !controlled.isEmpty else { return false }
         let playable = controlled.filter { canPlay($0.value) }
         if playable.contains(where: { key, value in value.gain > 0 && (prerollUntil[key] ?? 0) > now() }) { return true }
@@ -306,7 +318,7 @@ final class AudioCoordinator: @unchecked Sendable {
 
     func memberRoutesChanged() {
         guard let route, lastError == nil else { return }
-        for (key, request) in requests where request.gain != 1 && !request.members.isEmpty {
+        for (key, request) in requests where !bypasses(request.gain) && !request.members.isEmpty {
             let routes = inspectRoutes(request, output: route)
             let supported = routes.supported && !routes.members.isEmpty
             if supported != (taps[key] != nil) { dirty = true; return }
@@ -385,7 +397,7 @@ final class AudioCoordinator: @unchecked Sendable {
             var eligible: [SourceID: Request] = [:]
             controls = [:]
             for (key, request) in requests {
-                guard request.gain != 1 else { controls[key] = .bypassed; continue }
+                guard !bypasses(request.gain) else { controls[key] = .bypassed; continue }
                 let routes = inspectRoutes(request, output: output)
                 if routes.members != request.members { requests[key]?.members = routes.members }
                 guard !routes.members.isEmpty else {
@@ -497,10 +509,19 @@ final class AudioCoordinator: @unchecked Sendable {
 
     var sortedTapKeys: [SourceID] { taps.keys.sorted { $0.raw < $1.raw } }
 
+    private func playbackRoute(capturing output: OutputRoute) throws -> OutputRoute {
+        guard case .device(let uid) = sink else { return output }
+        sinkRoute = nil
+        let resolved = try hardware.outputRoute(uid: uid)
+        sinkRoute = resolved
+        return resolved
+    }
+
     private func startOutputGraph(_ output: OutputRoute) throws {
-        let created = try hardware.createAggregate(output, taps: order.compactMap { taps[$0] })
+        let playback = try playbackRoute(capturing: output)
+        let created = try hardware.createAggregate(playback, taps: order.compactMap { taps[$0] })
         aggregate = created
-        let layout = try hardware.layout(created, route: output, taps: order.compactMap { taps[$0] })
+        let layout = try hardware.layout(created, route: playback, taps: order.compactMap { taps[$0] })
         order = layout.slots.map(\.key)
         renderer.apply(layout, gains: order.map { startGain($0) })
         renderer.configure(sampleRate: layout.sampleRate, framesPerBuffer: hardware.bufferFrames(created))
@@ -560,6 +581,12 @@ final class AudioCoordinator: @unchecked Sendable {
         taps[tap.key] = tap
     }
 
+    private var failureNotice: String {
+        sink == .systemDefault
+            ? "Volume could not be applied; direct playback restored"
+            : "Audio could not be sent to the chosen output; this app is held muted"
+    }
+
     func recordFailure(_ error: Error) {
         let reason = (error as? LayoutFault)?.message ?? error.localizedDescription
         var recoveryErrors: [String] = []
@@ -568,8 +595,9 @@ final class AudioCoordinator: @unchecked Sendable {
             for key in sortedTapKeys {
                 do {
                     let explicitlyMuted = requests[key]?.gain == 0
-                    try setBehavior(explicitlyMuted ? .muted : .unmuted, key: key)
-                    controls[key] = explicitlyMuted ? .muted : .failed("Volume could not be applied; direct playback restored")
+                    let restoresDirectPlayback = !explicitlyMuted && sink == .systemDefault
+                    try setBehavior(restoresDirectPlayback ? .unmuted : .muted, key: key)
+                    controls[key] = explicitlyMuted ? .muted : .failed(failureNotice)
                 } catch {
                     controls[key] = .failed("Could not verify playback or mute state")
                     recoveryErrors.append(key.fallbackName)
@@ -580,8 +608,7 @@ final class AudioCoordinator: @unchecked Sendable {
         }
         for key in requests.keys where controls[key] == nil { controls[key] = .failed(reason) }
         lastError = reason + (recoveryErrors.isEmpty ? "" : "; recovery unverified for " + recoveryErrors.joined(separator: ", "))
-        let delays: [TimeInterval] = [1, 2, 5, 15, 30]
-        retryAt = now() + delays[min(retryIndex, delays.count - 1)]
+        retryAt = now() + Self.retryDelays[min(retryIndex, Self.retryDelays.count - 1)]
         retryIndex += 1
         revision += 1
         DiagnosticLog.record("control.failure", "reason=\(lastError ?? reason) retryAt=\(String(describing: retryAt)) attempt=\(retryIndex)")
@@ -623,6 +650,7 @@ final class AudioCoordinator: @unchecked Sendable {
         pendingPriming.removeAll()
         idleDeadline = nil
         route = nil
+        sinkRoute = nil
         lastError = nil
         retryAt = nil
         retryIndex = 0
@@ -667,6 +695,11 @@ final class AudioCoordinator: @unchecked Sendable {
             let tap = taps[key]!
             return "tap \(key.raw) id=\(tap.id) members=\(tap.members) route=\(tap.route) mute=\(behaviorName(tap.behavior)) state=\(String(describing: controls[key])) retiredUntil=\(String(describing: retired[key]?.deadline))"
         }
-        return lines + monitorDiagnostics()
+        return lines + sinkDiagnostics + monitorDiagnostics()
+    }
+
+    private var sinkDiagnostics: [String] {
+        guard case .device(let uid) = sink else { return [] }
+        return ["playback=\(sinkRoute?.name ?? "-") device=\(sinkRoute?.uid ?? "-") chosen=\(uid)"]
     }
 }

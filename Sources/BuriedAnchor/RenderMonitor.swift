@@ -5,6 +5,7 @@ struct RenderMonitor {
     static let stallWindow: TimeInterval = 1.5
     static let maxStallRestarts = 2
     static let stallChainWindow: TimeInterval = 30
+    static let abandonChainWindow: TimeInterval = 120
 
     struct Observation {
         var progress: RenderProgress
@@ -15,6 +16,8 @@ struct RenderMonitor {
     var stalledGraphs = 0
     var lastStall: TimeInterval?
     var awaitingRecovery = false
+    var abandonedGraphs = 0
+    var lastAbandon: TimeInterval?
     var confirmedEpoch: UInt64?
     var applied: [SourceID: Float] = [:]
 
@@ -65,7 +68,7 @@ extension AudioCoordinator {
 
     func superviseRendering() {
         monitor.applied = monitor.applied.filter { key, _ in
-            requests[key].map { $0.gain != 1 } ?? false
+            requests[key].map { !bypasses($0.gain) } ?? false
         }
         guard !dirty else { return }
         confirmGains()
@@ -90,7 +93,7 @@ extension AudioCoordinator {
 
     private var pendingGains: [(key: SourceID, gain: Float)] {
         order.compactMap { key in
-            guard let gain = requests[key]?.gain, gain != 1, gain > monitor.acceptedGain(key) else { return nil }
+            guard let gain = requests[key]?.gain, !bypasses(gain), gain > monitor.acceptedGain(key) else { return nil }
             return (key, gain)
         }
     }
@@ -160,7 +163,18 @@ extension AudioCoordinator {
             recordFailure(error)
             return
         }
-        recordFailure(AudioFailure(message: "Audio rendering stopped again after \(RenderMonitor.maxStallRestarts) restarts"))
+        let failure = AudioFailure(message: "Audio rendering stopped again after \(RenderMonitor.maxStallRestarts) restarts")
+        guard sink == .systemDefault else {
+            if let lastAbandon = monitor.lastAbandon, now() - lastAbandon >= RenderMonitor.abandonChainWindow {
+                monitor.abandonedGraphs = 0
+            }
+            monitor.lastAbandon = now()
+            retryIndex = monitor.abandonedGraphs
+            monitor.abandonedGraphs += 1
+            recordFailure(failure)
+            return
+        }
+        recordFailure(failure)
         retryAt = nil
     }
 }

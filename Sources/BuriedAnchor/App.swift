@@ -57,6 +57,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             SelfTest.runMulti(model: model)
             return
         }
+        if CommandLine.arguments.contains("--route") {
+            SelfTest.runRoute(model: model)
+            return
+        }
         if SelfTest.isRequested {
             SelfTest.run(model: model)
             return

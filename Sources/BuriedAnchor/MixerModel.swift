@@ -46,6 +46,7 @@ final class MixerModel {
     var perAppOutput: Bool {
         didSet {
             UserDefaults.standard.set(perAppOutput, forKey: Self.perAppOutputKey)
+            engine.setOutputRouting(perAppOutput)
             outputRoutingChanged()
         }
     }
@@ -129,6 +130,7 @@ final class MixerModel {
         engine.start()
         engine.setSoftClip(softClip)
         engine.setLimiter(limitBoost)
+        engine.setOutputRouting(perAppOutput)
         installDiscoveryListener()
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
@@ -235,14 +237,16 @@ final class MixerModel {
         }
     }
 
-    func reset(_ id: SourceID) {
+    func reset(_ id: SourceID, keepingOutput: Bool = false) {
         DiagnosticLog.record("user.reset", "source=\(id.raw)")
         percents.removeValue(forKey: id)
         persist(percents, forKey: Self.defaultsKey)
         premute.removeValue(forKey: id)
         persist(premute, forKey: Self.premuteKey)
-        savedOutputs.removeValue(forKey: id)
-        persist(savedOutputs, forKey: Self.savedOutputsKey)
+        if !keepingOutput {
+            savedOutputs.removeValue(forKey: id)
+            persist(savedOutputs, forKey: Self.savedOutputsKey)
+        }
         engine.release(id)
         lastLive.removeValue(forKey: id)
         lastPlaying.removeValue(forKey: id)

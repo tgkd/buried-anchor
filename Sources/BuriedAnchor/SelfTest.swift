@@ -8,7 +8,7 @@ enum SelfTest {
 
     private static let modes = [
         "--selftest", "--multi", "--watch", "--suspend", "--loginitem", "--layout", "--render",
-        "--capture"
+        "--capture", "--route"
     ]
 
     private static var failures = 0
@@ -151,6 +151,7 @@ enum SelfTest {
         CoordinatorChecks.run { condition, name in expect(condition, name, name) }
         ProgressChecks.run({ condition, name in expect(condition, name, name) }, note: { note($0) })
         RetireChecks.run({ condition, name in expect(condition, name, name) }, note: { note($0) })
+        RouterChecks.run({ condition, name in expect(condition, name, name) }, note: { note($0) })
         DiagnosticLogChecks.run { condition, name in expect(condition, name, name) }
         finish(nil)
     }
@@ -566,6 +567,83 @@ enum SelfTest {
         }
     }
 
+    static func runRoute(model: MixerModel) {
+        let arguments = CommandLine.arguments
+        guard let index = arguments.firstIndex(of: "--route"), index + 2 < arguments.count else {
+            fail("usage: --route <match> <device> [pct]")
+            finish(nil)
+            return
+        }
+        let match = arguments[index + 1]
+        let wanted = arguments[index + 2]
+        let percent = index + 3 < arguments.count ? Double(arguments[index + 3]) ?? 100 : 100
+
+        note("=== route match=\(match) device=\(wanted) percent=\(percent) ===")
+        model.start()
+        let savedRouting = model.perAppOutput
+        model.perAppOutput = true
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1200))
+            note("permission=\(model.permission) output=\(model.outputDeviceName)")
+            await checkRoute(model, match: match, wanted: wanted, percent: percent)
+            model.perAppOutput = savedRouting
+            note("restored perAppOutput to \(savedRouting)")
+            finish(model)
+        }
+    }
+
+    private static func checkRoute(_ model: MixerModel, match: String, wanted: String, percent: Double) async {
+        guard let target = playing(model, matching: match) else {
+            fail("no playing row matching '\(match)'")
+            return
+        }
+        let originalDefault = defaultOutput()
+        let defaultUID = originalDefault.string(propertyAddress(kAudioDevicePropertyDeviceUID))
+        guard let device = model.outputDevices.first(where: {
+            $0.isSupported && $0.uid != defaultUID
+                && ($0.uid == wanted || $0.name.localizedCaseInsensitiveContains(wanted))
+        }) else {
+            let listing = model.outputDevices.map { "\($0.name)\($0.isSupported ? "" : " (unsupported)")" }
+            fail("no supported device matching '\(wanted)' besides the system default; devices: \(listing.joined(separator: ", "))")
+            return
+        }
+        note("target=\(target.id.raw) device=\(device.name) [\(device.uid)]")
+        let savedPercent = model.savedPercent(for: target.id)
+        let savedDestination = model.destination(for: target.id)
+
+        model.setPercent(percent, for: target.id)
+        model.setDestination(.device(uid: device.uid), for: target.id)
+        let routed = await measure(model, id: target.id, seconds: 3, settle: 2)
+        for line in model.engineDiagnostics() { note(line) }
+        note("A routed \(Int(percent))%: peak=\(fmt(routed)) controlled=\(isControlled(model, target.id)) error=\(model.engineError ?? "none")")
+        expect(isControlled(model, target.id), "the routed app is controlled", "the routed app is not controlled")
+        expect(model.rows.first { $0.id == target.id }?.isActive ?? false,
+               "the routed app renders", "the routed app does not render")
+        expect(routed > 0, "the routed app has a level", "no level on the chosen device")
+        expect(defaultOutput() == originalDefault, "the system default output is unchanged", "the system default output changed")
+
+        model.setPercent(0, for: target.id)
+        let muted = await measure(model, id: target.id, seconds: 2, settle: 2.5)
+        note("B muted: peak=\(fmt(muted))")
+        expect(muted < routed * 0.2, "mute drops the routed level", "still at \(fmt(muted))")
+
+        model.setPercent(percent, for: target.id)
+        let unmuted = await measure(model, id: target.id, seconds: 2, settle: 1.5)
+        note("C unmuted: peak=\(fmt(unmuted))")
+        expect(unmuted > 0, "unmute brings the routed level back", "no level after unmute")
+
+        model.setPercent(100, for: target.id)
+        model.setDestination(.systemDefault, for: target.id)
+        try? await Task.sleep(for: .milliseconds(3500))
+        note("D system default 100%: controlled=\(isControlled(model, target.id))")
+        expect(!isControlled(model, target.id), "system default at 100% releases control", "control was not released")
+
+        restore(model, target.id, savedPercent)
+        model.setDestination(savedDestination, for: target.id)
+        note("restored the output of \(target.id.raw) to \(savedDestination.uid ?? "default")")
+    }
+
     static func run(model: MixerModel) {
         let arguments = CommandLine.arguments
         guard let index = arguments.firstIndex(of: "--selftest") else { return }
@@ -647,7 +725,7 @@ enum SelfTest {
         if let saved {
             model.setPercent(saved, for: id)
         } else {
-            model.reset(id)
+            model.reset(id, keepingOutput: true)
         }
         note("restored \(id.raw) to \(saved.map { String(Int($0)) } ?? "unset")")
     }

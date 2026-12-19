@@ -28,6 +28,8 @@ struct ManagedTap {
 protocol AudioHardwareBackend: AnyObject {
     func defaultOutput() throws -> OutputRoute
     func defaultOutputUID() -> String?
+    func availableOutputs() -> [OutputDevice]
+    func outputRoute(uid: String) throws -> OutputRoute
     func outputIsUnavailable(_ uid: String) throws -> Bool
     func outputDevices(_ process: AudioObjectID) throws -> [AudioObjectID]
     func createTap(_ tap: ManagedTap) throws -> AudioObjectID
@@ -59,12 +61,43 @@ final class CoreAudioBackend: AudioHardwareBackend {
     func defaultOutput() throws -> OutputRoute {
         let id = systemObject.value(propertyAddress(kAudioHardwarePropertyDefaultOutputDevice),
                                     default: AudioObjectID(kAudioObjectUnknown))
+        return try supportedRoute(id, label: "default output", unusable: "No usable default output device")
+    }
+
+    func outputRoute(uid: String) throws -> OutputRoute {
+        let unusable = "The chosen output is not connected"
+        guard let id = outputDeviceIDs().first(where: { $0.string(propertyAddress(kAudioDevicePropertyDeviceUID)) == uid }) else {
+            throw AudioFailure(message: unusable)
+        }
+        return try supportedRoute(id, label: "chosen output", unusable: unusable)
+    }
+
+    func availableOutputs() -> [OutputDevice] {
+        outputDeviceIDs().compactMap { id in
+            guard let uid = usableOutputUID(id), !id.streams(kAudioObjectPropertyScopeOutput).isEmpty else { return nil }
+            return OutputDevice(uid: uid, name: outputName(id, uid: uid),
+                                isSupported: (try? supportedRoute(id, label: "chosen output", unusable: "")) != nil)
+        }
+    }
+
+    private func outputDeviceIDs() -> [AudioObjectID] {
+        systemObject.array(propertyAddress(kAudioHardwarePropertyDevices), of: AudioObjectID.self)
+    }
+
+    private func usableOutputUID(_ id: AudioObjectID) -> String? {
         guard id != kAudioObjectUnknown,
               id.value(propertyAddress(kAudioDevicePropertyDeviceIsAlive), default: UInt32(0)) != 0,
               let uid = id.string(propertyAddress(kAudioDevicePropertyDeviceUID)),
-              !uid.hasPrefix(Self.aggregatePrefix) else {
-            throw AudioFailure(message: "No usable default output device")
-        }
+              !uid.hasPrefix(Self.aggregatePrefix) else { return nil }
+        return uid
+    }
+
+    private func outputName(_ id: AudioObjectID, uid: String) -> String {
+        id.string(propertyAddress(kAudioObjectPropertyName)) ?? uid
+    }
+
+    private func supportedRoute(_ id: AudioObjectID, label: String, unusable: String) throws -> OutputRoute {
+        guard let uid = usableOutputUID(id) else { throw AudioFailure(message: unusable) }
         let channels = id.streamChannelCounts(kAudioObjectPropertyScopeOutput).reduce(0, +)
         let preferred = id.array(propertyAddress(kAudioDevicePropertyPreferredChannelsForStereo,
                                                 kAudioObjectPropertyScopeOutput), of: UInt32.self)
@@ -80,9 +113,9 @@ final class CoreAudioBackend: AudioHardwareBackend {
             return format.mChannelsPerFrame == 2 && pair.count == 2 && Set(pair) == [start, start + 1]
         }
         guard let selected else {
-            throw AudioFailure(message: "The default output must expose a mono or stereo stream for its preferred speaker pair")
+            throw AudioFailure(message: "The \(label) must expose a mono or stereo stream for its preferred speaker pair")
         }
-        return OutputRoute(id: id, uid: uid, name: id.string(propertyAddress(kAudioObjectPropertyName)) ?? uid,
+        return OutputRoute(id: id, uid: uid, name: outputName(id, uid: uid),
                            stream: UInt(selected.offset))
     }
 

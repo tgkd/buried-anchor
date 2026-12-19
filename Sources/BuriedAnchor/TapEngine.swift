@@ -42,7 +42,7 @@ final class TapEngine {
     func gain(for key: SourceID) -> Float { snapshot.gains[key] ?? 1 }
     func setGain(_ gain: Float, for key: SourceID, objectIDs: [AudioObjectID],
                  destination: OutputDestination = .systemDefault) {
-        command { $0.setGain(gain, key: key, members: objectIDs) }
+        command { $0.setGain(gain, key: key, members: objectIDs, destination: destination) }
     }
     func syncObjectIDs(_ ids: [AudioObjectID], for key: SourceID) {
         command { $0.syncMembers(ids, key: key) }
@@ -53,11 +53,12 @@ final class TapEngine {
     func updateActivity(_ keys: Set<SourceID>) { command { $0.updateActivity(keys) } }
     func wake() { command { $0.invalidate(reason: "wake") } }
     func willSleep() { command { $0.systemWillSleep() } }
-    func setSoftClip(_ enabled: Bool) { command { $0.renderer.setSoftClip(enabled) } }
-    func setLimiter(_ enabled: Bool) { command { $0.renderer.setLimiter(enabled) } }
+    func setSoftClip(_ enabled: Bool) { command { $0.setSoftClip(enabled) } }
+    func setLimiter(_ enabled: Bool) { command { $0.setLimiter(enabled) } }
+    func setOutputRouting(_ enabled: Bool) { command { $0.setRouting(enabled) } }
     func takePeak(for key: SourceID) -> Float { pendingPeaks.removeValue(forKey: key) ?? 0 }
     func takeClip() -> Bool { defer { pendingClip = false }; return pendingClip }
-    private func command(_ action: @escaping @Sendable (AudioCoordinator) -> Void) {
+    private func command(_ action: @escaping @Sendable (AudioRouter) -> Void) {
         loop.submit(generation: snapshot.generation, action)
     }
     func diagnostics() -> [String] { loop.diagnostics() }
@@ -66,10 +67,12 @@ final class TapEngine {
 private final class AudioControlLoop: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.buriedanchor.control", qos: .userInitiated)
     private let hardware = CoreAudioBackend()
-    private let coordinator: AudioCoordinator
+    private let router: AudioRouter
     private let publish: @Sendable (EngineSnapshot) -> Void
     private var timer: DispatchSourceTimer?
     private var systemListeners: [PropertyListener] = []
+    private var deviceListListener: PropertyListener?
+    private var observesDeviceList = false
     private var graphListeners: [PropertyListener] = []
     private var listenerEpoch = 0
     private var observedRevision = -1
@@ -80,7 +83,7 @@ private final class AudioControlLoop: @unchecked Sendable {
 
     init(publish: @escaping @Sendable (EngineSnapshot) -> Void) {
         self.publish = publish
-        coordinator = AudioCoordinator(hardware: hardware)
+        router = AudioRouter(hardware: hardware)
     }
 
     func start() {
@@ -92,18 +95,18 @@ private final class AudioControlLoop: @unchecked Sendable {
             timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(10))
             timer.setEventHandler { [weak self] in self?.flush() }
             self.timer = timer
-            self.coordinator.invalidate(reason: "startup")
+            self.router.invalidate(reason: "startup")
             timer.resume()
         }
     }
 
-    func submit(generation: Int, _ action: @escaping @Sendable (AudioCoordinator) -> Void) {
+    func submit(generation: Int, _ action: @escaping @Sendable (AudioRouter) -> Void) {
         queue.async {
-            guard self.started, self.coordinator.generation == generation else {
-                DiagnosticLog.record("control.commandDiscarded", "submitted=\(generation) current=\(self.coordinator.generation) started=\(self.started)")
+            guard self.started, self.router.generation == generation else {
+                DiagnosticLog.record("control.commandDiscarded", "submitted=\(generation) current=\(self.router.generation) started=\(self.started)")
                 return
             }
-            action(self.coordinator)
+            action(self.router)
             self.scheduleFlush()
         }
     }
@@ -120,13 +123,15 @@ private final class AudioControlLoop: @unchecked Sendable {
 
     private func flush() {
         guard started else { return }
-        coordinator.tick()
-        if observedRevision != coordinator.revision {
-            observedRevision = coordinator.revision
+        observeDeviceList(router.isRouting)
+        router.tick()
+        let revision = router.revision
+        if observedRevision != revision {
+            observedRevision = revision
             installGraphListeners()
         }
-        publish(coordinator.snapshot())
-        let state = coordinator.diagnostics()
+        publish(router.snapshot())
+        let state = router.diagnostics()
         if state != lastDiagnosticState {
             DiagnosticLog.record("engine.state", state.joined(separator: " | "))
             lastDiagnosticState = state
@@ -134,25 +139,43 @@ private final class AudioControlLoop: @unchecked Sendable {
         let now = ProcessInfo.processInfo.systemUptime
         if now >= nextHeartbeat {
             nextHeartbeat = now + 30
-            DiagnosticLog.record("engine.heartbeat", "callbacks=\(coordinator.renderer.callbackCount) epoch=\(coordinator.renderer.progress.epoch) epochCallbacks=\(coordinator.renderer.progress.callbacks) frames=\(coordinator.renderer.progress.frames) | " + state.joined(separator: " | "))
-            for line in hardware.diagnostics(Array(coordinator.taps.values)) {
+            let counters = router.coordinators.map(Self.counters)
+            DiagnosticLog.record("engine.heartbeat", (counters + state).joined(separator: " | "))
+            for line in hardware.diagnostics(router.coordinators.flatMap(\.taps.values)) {
                 DiagnosticLog.record("hal.readback", line)
             }
         }
     }
 
+    private static func counters(_ coordinator: AudioCoordinator) -> String {
+        let progress = coordinator.renderer.progress
+        let sink = coordinator.sink.uid.map { "sink=\($0) " } ?? ""
+        return "\(sink)callbacks=\(coordinator.renderer.callbackCount) epoch=\(progress.epoch) epochCallbacks=\(progress.callbacks) frames=\(progress.frames)"
+    }
+
+    private func observeDeviceList(_ observes: Bool) {
+        guard observes != observesDeviceList else { return }
+        observesDeviceList = observes
+        deviceListListener = !observes ? nil : PropertyListener(systemObject, propertyAddress(kAudioHardwarePropertyDevices), queue: queue) { [weak self] in
+            guard let self, self.started, self.observesDeviceList else { return }
+            self.router.devicesChanged()
+            self.scheduleFlush()
+        }
+    }
+
     private func installSystemListeners() {
         systemListeners.removeAll()
-        let generation = coordinator.generation
+        observeDeviceList(false)
+        let generation = router.generation
         let route = PropertyListener(systemObject, propertyAddress(kAudioHardwarePropertyDefaultOutputDevice), queue: queue) { [weak self] in
-            guard let self, self.started, self.coordinator.generation == generation else { return }
-            self.coordinator.invalidate(reason: "default output changed")
+            guard let self, self.started, self.router.generation == generation else { return }
+            self.router.invalidate(reason: "default output changed")
             self.scheduleFlush()
         }
         let restart = PropertyListener(systemObject, propertyAddress(kAudioHardwarePropertyServiceRestarted), queue: queue) { [weak self] in
-            guard let self, self.started, self.coordinator.generation == generation else { return }
+            guard let self, self.started, self.router.generation == generation else { return }
             self.graphListeners.removeAll()
-            self.coordinator.serviceRestarted()
+            self.router.serviceRestarted()
             self.installSystemListeners()
             self.scheduleFlush()
         }
@@ -161,26 +184,38 @@ private final class AudioControlLoop: @unchecked Sendable {
 
     private func installGraphListeners() {
         listenerEpoch += 1
-        let epoch = listenerEpoch
         graphListeners.removeAll()
+        for coordinator in router.coordinators { installGraphListeners(for: coordinator) }
+    }
+
+    private func installGraphListeners(for coordinator: AudioCoordinator) {
+        let epoch = listenerEpoch
+        let router = self.router
         func listen(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
                     _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
                     _ react: @escaping @Sendable (AudioCoordinator) -> Void = { $0.graphChanged() }) {
             if let listener = PropertyListener(object, propertyAddress(selector, scope), queue: queue, handler: { [weak self] in
                 guard let self, self.started, self.listenerEpoch == epoch else { return }
                 DiagnosticLog.record("hal.propertyChanged", "object=\(object) selector=\(fourCC(selector)) scope=\(fourCC(scope))")
-                react(self.coordinator)
+                react(coordinator)
                 self.scheduleFlush()
             }) { graphListeners.append(listener) }
         }
         for process in Set(coordinator.requests.values.flatMap(\.members)) {
             listen(process, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput) { $0.memberRoutesChanged() }
         }
-        if let route = coordinator.route {
-            listen(route.id, kAudioDevicePropertyDeviceIsAlive)
-            listen(route.id, kAudioDevicePropertyNominalSampleRate)
-            listen(route.id, kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput)
-            listen(route.id, kAudioDevicePropertyPreferredChannelsForStereo, kAudioObjectPropertyScopeOutput)
+        func listenToDevice(_ device: AudioObjectID, _ react: @escaping @Sendable (AudioCoordinator) -> Void) {
+            listen(device, kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, react)
+            listen(device, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, react)
+            listen(device, kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput, react)
+            listen(device, kAudioDevicePropertyPreferredChannelsForStereo, kAudioObjectPropertyScopeOutput, react)
+        }
+        if let route = coordinator.route { listenToDevice(route.id) { $0.graphChanged() } }
+        if let playback = coordinator.sinkRoute, router.devices.contains(where: { $0.uid == playback.uid }) {
+            listenToDevice(playback.id) {
+                $0.graphChanged()
+                router.devicesChanged()
+            }
         }
         if let aggregate = coordinator.aggregate {
             listen(aggregate, kAudioDevicePropertyIOStoppedAbnormally)
@@ -200,9 +235,10 @@ private final class AudioControlLoop: @unchecked Sendable {
             timer?.cancel()
             timer = nil
             systemListeners.removeAll()
+            observeDeviceList(false)
             graphListeners.removeAll()
-            coordinator.shutdown()
-            DiagnosticLog.record("engine.stopped", coordinator.diagnostics().joined(separator: " | "))
+            router.shutdown()
+            DiagnosticLog.record("engine.stopped", router.diagnostics().joined(separator: " | "))
             done.signal()
         }
         if done.wait(timeout: .now() + Self.barrierTimeout) == .timedOut {
@@ -215,7 +251,7 @@ private final class AudioControlLoop: @unchecked Sendable {
         let result = OSAllocatedUnfairLock<[String]?>(initialState: nil)
         let done = DispatchSemaphore(value: 0)
         queue.async { [self] in
-            let lines = coordinator.diagnostics()
+            let lines = router.diagnostics()
             result.withLock { $0 = lines }
             done.signal()
         }
